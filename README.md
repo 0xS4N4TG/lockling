@@ -1,6 +1,6 @@
 # Lockling
 
-**[actuallyopenmount.space](https://actuallyopenmount.space)**: the actually open OpenMount.
+**[lockling.space](https://lockling.space)**: the actually open OpenMount.
 
 [![Latest release](https://img.shields.io/github/v/release/0xS4N4TG/lockling)](https://github.com/0xS4N4TG/lockling/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)

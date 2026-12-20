@@ -2,6 +2,8 @@
 // one-line change here; every page, title and meta tag reads from it.
 export const BRAND = {
   name: "Lockling",
+  // The main address. actuallyopenmount.space still serves the same site:
+  // installed apps check it for updates and older share links point there.
   domain: "lockling.space",
   repo: "https://github.com/0xS4N4TG/lockling",
   // The app's folder in My Drive keeps its original name so existing

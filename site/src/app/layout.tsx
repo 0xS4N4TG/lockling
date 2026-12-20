@@ -23,7 +23,7 @@ export const metadata: Metadata = {
     description: "Your own cloud in Finder, encrypted on your Mac before it uploads. Google Drive, Dropbox, Cloudflare R2 or Backblaze B2. Free and open source.",
     siteName: BRAND.name,
     type: "website",
-    images: [{ url: "/og.png", width: 1200, height: 630, alt: "Lockling: your cloud, your keys" }],
+    images: [{ url: "/og.png", width: 1200, height: 630, alt: "Lockling: your cloud, your keys. Google Drive, Dropbox, Cloudflare R2, Backblaze B2" }],
   },
   twitter: {
     card: "summary_large_image",
