@@ -4,13 +4,13 @@
     <title>Lockling</title>
     <link>https://actuallyopenmount.space/appcast.xml</link>
     <item>
-      <title>Lockling 0.1.5</title>
-      <pubDate>Thu, 17 Dec 2026 21:43:34 +0000</pubDate>
-      <sparkle:version>202612180311</sparkle:version>
-      <sparkle:shortVersionString>0.1.5</sparkle:shortVersionString>
+      <title>Lockling 0.1.6</title>
+      <pubDate>Wed, 23 Dec 2026 19:51:54 +0000</pubDate>
+      <sparkle:version>202612240118</sparkle:version>
+      <sparkle:shortVersionString>0.1.6</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[<ul><li>Connect Backblaze B2 and Dropbox</li><li>Recently Deleted on every provider: deleted files wait 30 days, encrypted, in your own storage</li><li>Cleaner Connect screens with each provider's mark</li><li>Support Lockling button in Settings</li></ul>]]></description>
-      <enclosure url="https://github.com/0xS4N4TG/lockling/releases/download/v0.1.5/Lockling.dmg" type="application/octet-stream" sparkle:edSignature="dqWjNP2apumg4y7oxWXHJaNLQ/ls7mNC4P8+Siz10IYa9AM1VsCkcvEsFERVOga0FZzNDTMQHcOQJGpekVDqDw==" length="34096989" />
+      <description><![CDATA[<ul><li>Lockling shows in the Dock and in ⌘Tab while its window is open, and goes back to the menu bar when you close it.</li><li>In a narrow window, the Overview cards stack instead of squeezing, so the upload card's text and buttons no longer get crushed.</li></ul>]]></description>
+      <enclosure url="https://github.com/0xS4N4TG/lockling/releases/download/v0.1.6/Lockling.dmg" type="application/octet-stream" sparkle:edSignature="nCAUnJ6hyGjlTwgkXgrwlKE5hYrqJrjcSOdp/AVqhd49sz+IsqlgXTBE3IniDwHSvXyVG4w4+FGcAhgyjnZBCA==" length="34106218" />
     </item>
   </channel>
 </rss>
