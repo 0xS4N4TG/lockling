@@ -231,26 +231,24 @@ struct DriveTab: View {
                 }
 
                 if model.status.connected {
-                    HStack(alignment: .top, spacing: 16) {
+                    CardRow(minItemWidth: 380) {
                         FolderDropCard(wide: true)
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         if model.status.isUploading {
                             UploadCard()
-                                .frame(maxWidth: .infinity)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                                 .transition(Motion.slide(.trailing, reduceMotion))
                         }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
 
                     if !folders.isEmpty { folderGrid }
 
-                    HStack(alignment: .top, spacing: 16) {
+                    CardRow(minItemWidth: 320) {
                         StorageCard()
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         StatisticsCard()
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
-                    .fixedSize(horizontal: false, vertical: true)
 
                     if !recent.isEmpty { recentCard }
                 }

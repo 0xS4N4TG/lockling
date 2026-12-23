@@ -331,3 +331,55 @@ func pickFilesToUpload(model: AppModel, into folder: String = "") {
         model.handleDrop(panel.urls, into: folder)
     }
 }
+
+// MARK: - Card rows
+
+/// Cards side by side when each gets at least `minItemWidth`, stacked
+/// otherwise, so a narrow window never squeezes a card's text and buttons.
+/// Side by side, the cards share the width equally and the row is as tall as
+/// the tallest; stacked, each takes the full width.
+struct CardRow: Layout {
+    var spacing: CGFloat = 16
+    var minItemWidth: CGFloat = 360
+
+    private func sideBySide(_ width: CGFloat, _ n: Int) -> Bool {
+        n <= 1 || width >= CGFloat(n) * minItemWidth + CGFloat(n - 1) * spacing
+    }
+
+    private func itemWidth(_ width: CGFloat, _ n: Int) -> CGFloat {
+        (width - CGFloat(n - 1) * spacing) / CGFloat(n)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let n = subviews.count
+        guard n > 0 else { return .zero }
+        let width = proposal.width ?? (CGFloat(n) * minItemWidth + CGFloat(n - 1) * spacing)
+        if sideBySide(width, n) {
+            let w = itemWidth(width, n)
+            let h = subviews.map { $0.sizeThatFits(ProposedViewSize(width: w, height: nil)).height }.max() ?? 0
+            return CGSize(width: width, height: h)
+        }
+        let heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
+        return CGSize(width: width, height: heights.reduce(0, +) + CGFloat(n - 1) * spacing)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let n = subviews.count
+        guard n > 0 else { return }
+        if sideBySide(bounds.width, n) {
+            let w = itemWidth(bounds.width, n)
+            var x = bounds.minX
+            for s in subviews {
+                s.place(at: CGPoint(x: x, y: bounds.minY), proposal: ProposedViewSize(width: w, height: bounds.height))
+                x += w + spacing
+            }
+        } else {
+            var y = bounds.minY
+            for s in subviews {
+                let h = s.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
+                s.place(at: CGPoint(x: bounds.minX, y: y), proposal: ProposedViewSize(width: bounds.width, height: h))
+                y += h + spacing
+            }
+        }
+    }
+}

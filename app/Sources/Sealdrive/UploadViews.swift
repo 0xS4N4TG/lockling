@@ -289,24 +289,37 @@ struct FolderDropCard: View {
                 Text("They're encrypted on this Mac before anything leaves it.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button {
-                        pickFilesToUpload(model: model, into: folder)
-                    } label: {
-                        Label("Choose Files…", systemImage: "arrow.up")
-                    }
-                    .glassButton(prominent: true)
-                    if model.finder.state == .on {
-                        Button("Open in Finder") { model.openDrive() }
-                            .glassButton()
-                    }
+                // Buttons keep their size: side by side if they fit, else
+                // one under the other. Never squeezed.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { dropButtons }
+                    VStack(alignment: .leading, spacing: 8) { dropButtons }
                 }
                 .padding(.top, 6)
             }
+            .layoutPriority(1)
             Spacer(minLength: 0)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension FolderDropCard {
+    @ViewBuilder
+    fileprivate var dropButtons: some View {
+        Button {
+            pickFilesToUpload(model: model, into: folder)
+        } label: {
+            Label("Choose Files…", systemImage: "arrow.up")
+        }
+        .glassButton(prominent: true)
+        .fixedSize()
+        if model.finder.state == .on {
+            Button("Open in Finder") { model.openDrive() }
+                .glassButton()
+                .fixedSize()
+        }
     }
 }
 

@@ -1,14 +1,44 @@
 [
   {
+    "version": "0.1.6",
+    "date": "2026-12-24",
+    "summary": "Dock icon and narrow-window fixes",
+    "changes": [
+      {
+        "type": "fixed",
+        "text": "Lockling shows in the Dock and in ⌘Tab while its window is open, and goes back to the menu bar when you close it."
+      },
+      {
+        "type": "fixed",
+        "text": "In a narrow window, the Overview cards stack instead of squeezing, so the upload card's text and buttons no longer get crushed."
+      }
+    ]
+  },
+  {
     "version": "0.1.5",
     "date": "2026-12-18",
     "summary": "Backblaze B2 and Dropbox, and Recently Deleted everywhere",
     "changes": [
-      { "type": "new", "text": "Connect Backblaze B2: paste an application key for one private bucket." },
-      { "type": "new", "text": "Connect Dropbox: sign in with Dropbox. Lockling only sees its own folder, Apps/Lockling." },
-      { "type": "new", "text": "Recently Deleted on Cloudflare R2, Backblaze B2 and Dropbox: deleted files wait 30 days, still encrypted, inside your own storage. Before, deletes on R2 were permanent." },
-      { "type": "changed", "text": "Cleaner Connect screens, with each provider's own mark." },
-      { "type": "new", "text": "A Support Lockling button in Settings." }
+      {
+        "type": "new",
+        "text": "Connect Backblaze B2: paste an application key for one private bucket."
+      },
+      {
+        "type": "new",
+        "text": "Connect Dropbox: sign in with Dropbox. Lockling only sees its own folder, Apps/Lockling."
+      },
+      {
+        "type": "new",
+        "text": "Recently Deleted on Cloudflare R2, Backblaze B2 and Dropbox: deleted files wait 30 days, still encrypted, inside your own storage. Before, deletes on R2 were permanent."
+      },
+      {
+        "type": "changed",
+        "text": "Cleaner Connect screens, with each provider's own mark."
+      },
+      {
+        "type": "new",
+        "text": "A Support Lockling button in Settings."
+      }
     ]
   },
   {
@@ -16,9 +46,18 @@
     "date": "2026-12-17",
     "summary": "Lockling updates itself",
     "changes": [
-      { "type": "new", "text": "Lockling tells you when an update is ready and installs it for you. This is the last version you need to download by hand." },
-      { "type": "new", "text": "Check for Updates in Settings and in the app menu." },
-      { "type": "changed", "text": "Cloudflare R2 uses a new Lockling sign-in. On Cloudflare's consent screen, switch on Account API Tokens Write before you click Authorize." }
+      {
+        "type": "new",
+        "text": "Lockling tells you when an update is ready and installs it for you. This is the last version you need to download by hand."
+      },
+      {
+        "type": "new",
+        "text": "Check for Updates in Settings and in the app menu."
+      },
+      {
+        "type": "changed",
+        "text": "Cloudflare R2 uses a new Lockling sign-in. On Cloudflare's consent screen, switch on Account API Tokens Write before you click Authorize."
+      }
     ]
   },
   {
@@ -26,8 +65,14 @@
     "date": "2026-12-16",
     "summary": "Cloudflare R2",
     "changes": [
-      { "type": "new", "text": "Keep your drive in your own Cloudflare R2 bucket: choose Connect Cloudflare R2, sign in and pick a private bucket." },
-      { "type": "changed", "text": "On R2, deletes were permanent and share links worked with Google Drive only. Recently Deleted came to R2 in 0.1.5." }
+      {
+        "type": "new",
+        "text": "Keep your drive in your own Cloudflare R2 bucket: choose Connect Cloudflare R2, sign in and pick a private bucket."
+      },
+      {
+        "type": "changed",
+        "text": "On R2, deletes were permanent and share links worked with Google Drive only. Recently Deleted came to R2 in 0.1.5."
+      }
     ]
   },
   {
@@ -35,8 +80,14 @@
     "date": "2026-12-16",
     "summary": "Groundwork for Cloudflare R2",
     "changes": [
-      { "type": "new", "text": "The engine can store files in Cloudflare R2, with multipart uploads and server-side renames. Thanks to @perryraskin." },
-      { "type": "changed", "text": "Nothing changes for Google Drive users." }
+      {
+        "type": "new",
+        "text": "The engine can store files in Cloudflare R2, with multipart uploads and server-side renames. Thanks to @perryraskin."
+      },
+      {
+        "type": "changed",
+        "text": "Nothing changes for Google Drive users."
+      }
     ]
   },
   {
@@ -44,9 +95,18 @@
     "date": "2026-12-15",
     "summary": "First-launch fix",
     "changes": [
-      { "type": "fixed", "text": "First launch on a new Mac no longer fails with a timeout while macOS checks the downloaded app. Lockling waits up to two minutes and retries once." },
-      { "type": "changed", "text": "Lockling no longer writes a log file. Settings → Diagnostics → Copy Diagnostics copies its messages if something goes wrong." },
-      { "type": "fixed", "text": "The app reports its real version." }
+      {
+        "type": "fixed",
+        "text": "First launch on a new Mac no longer fails with a timeout while macOS checks the downloaded app. Lockling waits up to two minutes and retries once."
+      },
+      {
+        "type": "changed",
+        "text": "Lockling no longer writes a log file. Settings → Diagnostics → Copy Diagnostics copies its messages if something goes wrong."
+      },
+      {
+        "type": "fixed",
+        "text": "The app reports its real version."
+      }
     ]
   },
   {
@@ -54,10 +114,22 @@
     "date": "2026-12-14",
     "summary": "First release",
     "changes": [
-      { "type": "new", "text": "An encrypted drive in Finder, stored in your own Google Drive. Files and their names are encrypted on your Mac before upload." },
-      { "type": "new", "text": "Files take no space until you open them, and big files stream." },
-      { "type": "new", "text": "Share a file or folder with a link that expires." },
-      { "type": "new", "text": "Recently Deleted, older versions and quick search (⌃⌥O)." }
+      {
+        "type": "new",
+        "text": "An encrypted drive in Finder, stored in your own Google Drive. Files and their names are encrypted on your Mac before upload."
+      },
+      {
+        "type": "new",
+        "text": "Files take no space until you open them, and big files stream."
+      },
+      {
+        "type": "new",
+        "text": "Share a file or folder with a link that expires."
+      },
+      {
+        "type": "new",
+        "text": "Recently Deleted, older versions and quick search (⌃⌥O)."
+      }
     ]
   }
 ]

@@ -218,7 +218,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.isReleasedWhenClosed = false
             w.setFrameAutosaveName("SealdriveMain")
             w.center()
+            w.delegate = self
             window = w
+        }
+        // While the window is open Lockling is a normal app: in the Dock and
+        // in ⌘Tab. It goes back to menu bar only when the window closes.
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -311,5 +317,13 @@ final class HotKey {
     deinit {
         if let ref { UnregisterEventHotKey(ref) }
         if let handler { RemoveEventHandler(handler) }
+    }
+}
+
+extension AppDelegate: NSWindowDelegate {
+    /// The main window closed: back to a menu bar app with no Dock icon.
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        NSApp.setActivationPolicy(.accessory)
     }
 }
