@@ -4,13 +4,13 @@
     <title>Lockling</title>
     <link>https://actuallyopenmount.space/appcast.xml</link>
     <item>
-      <title>Lockling 0.1.6</title>
-      <pubDate>Wed, 23 Dec 2026 19:51:54 +0000</pubDate>
-      <sparkle:version>202612240118</sparkle:version>
-      <sparkle:shortVersionString>0.1.6</sparkle:shortVersionString>
+      <title>Lockling 0.1.7</title>
+      <pubDate>Thu, 24 Dec 2026 17:17:11 +0000</pubDate>
+      <sparkle:version>202612240218</sparkle:version>
+      <sparkle:shortVersionString>0.1.7</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[<ul><li>Lockling shows in the Dock and in ⌘Tab while its window is open, and goes back to the menu bar when you close it.</li><li>In a narrow window, the Overview cards stack instead of squeezing, so the upload card's text and buttons no longer get crushed.</li></ul>]]></description>
-      <enclosure url="https://github.com/0xS4N4TG/lockling/releases/download/v0.1.6/Lockling.dmg" type="application/octet-stream" sparkle:edSignature="nCAUnJ6hyGjlTwgkXgrwlKE5hYrqJrjcSOdp/AVqhd49sz+IsqlgXTBE3IniDwHSvXyVG4w4+FGcAhgyjnZBCA==" length="34106218" />
+      <description><![CDATA[<ul><li>Files that aren't downloaded yet open and stream again. In earlier versions macOS refused Lockling's answer, so videos and other files over 4 MB kept loading and never opened.</li><li>Unlocking twice in quick succession no longer shows "couldn't open the Finder item list".</li></ul>]]></description>
+      <enclosure url="https://github.com/0xS4N4TG/lockling/releases/download/v0.1.7/Lockling.dmg" type="application/octet-stream" sparkle:edSignature="jF2Duih5D+jxCvg3V1w4WnDp+mK12uw+tltDcTXKX06TKz3mEF4QwCRhtnE3GyuJp64xbReiFPcNigqigiVkBg==" length="34133723" />
     </item>
   </channel>
 </rss>
