@@ -189,6 +189,40 @@ func (t *Tree) bump(id string, before uint64) (*Record, error) {
 	return out, err
 }
 
+// Renew gives files a new content version without changing them, so the
+// system drops whatever it saved for the old one. IDs that aren't files in
+// the drive are skipped. It returns how many files it renewed.
+func (t *Tree) Renew(ids []string) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.writeGen++ // a sync listing taken before this is stale
+	n := 0
+	err := t.S.db.Update(func(tx *bolt.Tx) error {
+		for _, id := range ids {
+			r, err := getRecord(tx, id)
+			if errors.Is(err, ErrNoSuchItem) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if r.Dir || r.Parent == TrashID {
+				continue
+			}
+			r.Gen++
+			if err := putRecord(tx, r, r.Path); err != nil {
+				return err
+			}
+			if err := journal(tx, r.ID, false); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	return n, err
+}
+
 // CreateFile adds a new file to a folder. If the name is taken it is
 // saved as a conflicted copy instead, never over the other file.
 func (t *Tree) CreateFile(ctx context.Context, parent, name string, body io.Reader, size int64, mod time.Time) (*Record, error) {

@@ -732,3 +732,35 @@ func byEntry(es []entry, name string) *entry {
 	}
 	return nil
 }
+
+// Renew moves a file's content version and nothing else, tells the system
+// about it, and leaves the content readable under the new version.
+func TestRenewMovesOnlyTheContentVersion(t *testing.T) {
+	e := newEnv(t)
+	data := []byte("same bytes before and after")
+	e.writeCloud("movie.bin", data)
+	e.writeCloud("other.bin", data)
+	items := e.children(RootID)
+	it, other := byName(items, "movie.bin"), byName(items, "other.bin")
+	anchor := e.tree.S.Anchor()
+	n, err := e.tree.Renew([]string{it.ID, "no-such-id", RootID})
+	if err != nil || n != 1 {
+		t.Fatalf("renewed %d: %v", n, err)
+	}
+	items = e.children(RootID)
+	now := byName(items, "movie.bin")
+	if now.ContentVersion == it.ContentVersion || now.ID != it.ID || now.Size != it.Size || !now.ModTime.Equal(it.ModTime) {
+		t.Fatalf("before %+v, after %+v", it, now)
+	}
+	if o := byName(items, "other.bin"); o.ContentVersion != other.ContentVersion {
+		t.Fatal("a file that wasn't named changed too")
+	}
+	up, _, _, _, err := e.tree.S.ChangesSince(anchor, 10)
+	if err != nil || len(up) != 1 || up[0].ID != it.ID {
+		t.Fatalf("changes: %v %v", up, err)
+	}
+	q := url.Values{"id": {it.ID}, "version": {now.ContentVersion}}
+	if code, _, b := e.do("GET", "/fp/content", q, nil, nil, nil); code != 200 || !bytes.Equal(b, data) {
+		t.Fatalf("read after renew: %d", code)
+	}
+}

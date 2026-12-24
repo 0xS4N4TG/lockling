@@ -376,3 +376,38 @@ func TestPasswordStrengthRoute(t *testing.T) {
 		t.Fatalf("guessable password accepted: %d %v", code, out)
 	}
 }
+
+// Two Connects at once (a double click on Unlock, or the app reconnecting
+// while the person unlocks) must open the drive once. Before driveMu both
+// opened it and the second failed with "open item store: timeout".
+func TestConcurrentConnectsOpenTheDriveOnce(t *testing.T) {
+	e, c, _ := newTestEngine(t)
+	var keys Keys
+	if code := c.do("POST", "/vault/create", map[string]string{"password": "a good long password"}, &keys); code != 200 {
+		t.Fatalf("create: %d", code)
+	}
+	const n = 6
+	errs := make(chan error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		go func() {
+			<-start
+			errs <- e.Connect(context.Background(), ConnectOptions{MasterKey: keys.MasterKey})
+		}()
+	}
+	close(start)
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("connect %d: %v", i, err)
+		}
+	}
+	if s := e.Status(); s.LastError != "" {
+		t.Fatalf("connected with an error: %s", s.LastError)
+	}
+	if _, err := e.fpTreeOrErr(); err != nil {
+		t.Fatalf("Finder item list: %v", err)
+	}
+	if code := c.do("POST", "/drive/eject", nil, nil); code != 200 {
+		t.Fatalf("eject: %d", code)
+	}
+}

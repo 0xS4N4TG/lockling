@@ -248,6 +248,48 @@ final class FinderDomain: ObservableObject {
         return failed
     }
 
+    /// Before 0.1.7 the extension answered streaming reads with a file macOS
+    /// refuses. macOS keeps that refused answer for as long as the file's
+    /// content version stays the same, so a file someone tried to open then
+    /// would never open again. The engine gives such files a new version,
+    /// once per drive (`renew`). Which ones were tried can't be told, so it
+    /// covers every file with no copy on this Mac: they hold no local data
+    /// or edits, and files that do are left alone.
+    func repairRefusedReads(renew: ([String]) async throws -> Void) async {
+        guard state == .on, lastConnected == true, let d = domain, let root = rootURL, !repairing else { return }
+        let key = "refusedReadsRepaired-" + d.identifier.rawValue
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        repairing = true
+        defer { repairing = false }
+        let urls = await Task.detached(priority: .utility) { () -> [URL]? in
+            let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey]
+            var complete = true
+            guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [],
+                                                         errorHandler: { _, _ in complete = false; return true }) else { return nil }
+            var found: [URL] = []
+            for case let u as URL in e {
+                guard let v = try? u.resourceValues(forKeys: keys), v.isRegularFile == true else { continue }
+                if (v.fileSize ?? 0) > 0, v.totalFileAllocatedSize == 0 { found.append(u) }
+            }
+            return complete ? found : nil // a folder couldn't be listed: try again later
+        }.value
+        guard let urls else { return }
+        var ids: [String] = []
+        for u in urls {
+            if let (id, _) = try? await NSFileProviderManager.identifierForUserVisibleFile(at: u) { ids.append(id.rawValue) }
+        }
+        do {
+            for i in stride(from: 0, to: ids.count, by: 1000) {
+                try await renew(Array(ids[i..<min(i + 1000, ids.count)]))
+            }
+            UserDefaults.standard.set(true, forKey: key)
+            if !ids.isEmpty { signal() }
+        } catch {
+            // The engine went away; the next status tries again.
+        }
+    }
+    private var repairing = false
+
     /// Adds up the space opened files take in the Finder location. It walks
     /// the folder, so it runs at most every 30 seconds.
     func measure(force: Bool = false) async {

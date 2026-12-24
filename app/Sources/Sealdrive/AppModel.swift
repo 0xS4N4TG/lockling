@@ -817,6 +817,9 @@ final class AppModel: ObservableObject {
         finder.engineAnchor(s.fpAnchor)
         await refreshItems(force: false)
         await finder.measure()
+        await finder.repairRefusedReads { ids in
+            let _: Empty = try await self.engine.post("/fp/renew", ["ids": ids])
+        }
     }
 
     private func updateRate(_ s: EngineStatus) {

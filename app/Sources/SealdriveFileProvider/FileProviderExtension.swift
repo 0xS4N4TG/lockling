@@ -81,7 +81,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     /// Streaming (PRD 6.3): only the bytes asked for, rounded out to the
     /// alignment and to at least 4 MiB, written at their offset in a
-    /// sparse file the size of the whole file.
+    /// sparse file that ends where they end.
     func fetchPartialContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion,
                               request: NSFileProviderRequest, minimalRange requestedRange: NSRange, aligningTo alignment: Int,
                               options: NSFileProviderFetchContentsOptions = [],
@@ -115,7 +115,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 defer { try? FileManager.default.removeItem(at: part) }
                 let w = try FileHandle(forWritingTo: out)
                 defer { try? w.close() }
-                try w.truncate(atOffset: UInt64(size))
                 try w.seek(toOffset: UInt64(start))
                 let r = try FileHandle(forReadingFrom: part)
                 defer { try? r.close() }
@@ -126,14 +125,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
                 guard written == end - start else { throw NSFileProviderError(.serverUnreachable) }
                 progress.completedUnitCount = progress.totalUnitCount
-                // fetchedRange must be exactly the requested range or the
-                // whole file <0, size>; anything else (such as the wider,
-                // rounded-out chunk downloaded above) fails materialization
-                // with EINVAL / cannotMaterialize. The extra bytes around the
-                // requested range are in the file and the system ignores them.
-                let fetched = (start == 0 && end == size)
-                    ? NSRange(location: 0, length: Int(size))
-                    : requestedRange
+                // The file must end exactly where the fetched range ends.
+                // The header says anything past it is ignored, but macOS
+                // refuses a longer file ("extent length is not as
+                // expected", cannotMaterialize), keeps the refused reply
+                // and fails every later read of the file with it. Writing
+                // nothing past `end` gives the right length.
+                let fetched = NSRange(location: Int(start), length: Int(end - start))
                 completionHandler(out, FPItem(item), fetched, [], nil)
             } catch {
                 completionHandler(nil, nil, NSRange(location: 0, length: 0), [], api.finderError(error))

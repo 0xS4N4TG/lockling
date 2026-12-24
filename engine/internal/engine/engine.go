@@ -57,7 +57,13 @@ type Engine struct {
 	cfg Config
 	ctl *gate.Controller
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// driveMu lets one Connect or eject run at a time. Without it two
+	// Connects arriving together (a double click on Unlock, or the app
+	// reconnecting while the person unlocks) both see "not connected",
+	// both open the drive, and the second times out on the item store's
+	// file lock.
+	driveMu  sync.Mutex
 	token    string
 	tokenGen int
 	backend  *storage.Backend
@@ -670,6 +676,8 @@ func (e *Engine) Connect(ctx context.Context, o ConnectOptions) error {
 	if err := vf.Check(m); err != nil {
 		return err
 	}
+	e.driveMu.Lock()
+	defer e.driveMu.Unlock()
 	e.mu.Lock()
 	already := e.stack != nil
 	e.mu.Unlock()
@@ -873,6 +881,8 @@ func (e *Engine) Eject() error {
 
 // eject returns how many uploads were still waiting when it stopped.
 func (e *Engine) eject(wait time.Duration) (int, error) {
+	e.driveMu.Lock()
+	defer e.driveMu.Unlock()
 	e.cancelShareJobs() // they read through the drive that is going away
 	e.forgetShareFolder()
 	e.stopFP()

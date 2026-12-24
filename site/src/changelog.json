@@ -1,5 +1,20 @@
 [
   {
+    "version": "0.1.7",
+    "date": "2026-12-24",
+    "summary": "Big files open again",
+    "changes": [
+      {
+        "type": "fixed",
+        "text": "Files that aren't downloaded yet open and stream again. In earlier versions macOS refused Lockling's answer, so videos and other files over 4 MB kept loading and never opened."
+      },
+      {
+        "type": "fixed",
+        "text": "Unlocking twice in quick succession no longer shows \"couldn't open the Finder item list\"."
+      }
+    ]
+  },
+  {
     "version": "0.1.6",
     "date": "2026-12-24",
     "summary": "Dock icon and narrow-window fixes",

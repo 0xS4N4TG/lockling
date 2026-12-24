@@ -39,6 +39,7 @@ func Handler(tree func() (*Tree, error), classify Classifier) http.Handler {
 	mux.HandleFunc("POST /fp/item", h.postItem)
 	mux.HandleFunc("POST /fp/delete", h.delete)
 	mux.HandleFunc("POST /fp/pin", h.pin)
+	mux.HandleFunc("POST /fp/renew", h.renew)
 	return mux
 }
 
@@ -492,4 +493,25 @@ func (h *handler) pin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok(w, t.itemView(rec))
+}
+
+// renew gives the files in {"ids": [...]} a new content version.
+func (h *handler) renew(w http.ResponseWriter, r *http.Request) {
+	t := h.open(w)
+	if t == nil {
+		return
+	}
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		h.fail(w, badRequest{err})
+		return
+	}
+	n, err := t.Renew(in.IDs)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	ok(w, map[string]int{"renewed": n})
 }
