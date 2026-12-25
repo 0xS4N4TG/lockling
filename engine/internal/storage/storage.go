@@ -537,6 +537,7 @@ type Stack struct {
 	Gate      *gate.Fs
 	VFS       *vfs.VFS
 	cacheRoot string
+	cacheDir  string
 }
 
 // Open builds the stack for a master key.
@@ -624,10 +625,23 @@ func Open(ctx context.Context, b *Backend, master vault.MasterKey, ctl *gate.Con
 	vopt.DirPerms = 0o777
 	vopt.FilePerms = 0o666
 	vopt.Init(ctx)
+	writeBack := time.Duration(vopt.WriteBack)
+	waiting, err := WaitingInCache(config.GetCacheDir())
+	if err != nil {
+		fs.Errorf(nil, "look for files still to upload: %v", err)
+	}
+	if waiting > 0 {
+		vopt.WriteBack = fs.Duration(holdBack)
+	}
 	v := vfs.New(ctx, cf, &vopt)
+	if waiting > 0 {
+		if err := relink(ctx, v, writeBack); err != nil {
+			fs.Errorf(nil, "take up files still to upload: %v", err)
+		}
+	}
 
 	root := filepath.Join(config.GetCacheDir(), "vfs", filepath.FromSlash(encoder.OS.FromStandardPath(cryptName)))
-	st := &Stack{Crypt: cf, Cipher: cipher, Gate: g, VFS: v, cacheRoot: root}
+	st := &Stack{Crypt: cf, Cipher: cipher, Gate: g, VFS: v, cacheRoot: root, cacheDir: config.GetCacheDir()}
 	if trashed != nil {
 		st.Trash = &Trash{s: trashed, cipher: cipher}
 	}
@@ -655,6 +669,8 @@ func (s *Stack) DecryptPath(remote string) string {
 
 // Close flushes pending uploads (waiting up to timeout) and shuts down.
 // It returns how many files were still waiting to upload when it gave up.
+// Those stay in the cache, their only copy, and upload after the next Open;
+// every other decrypted copy is deleted.
 func (s *Stack) Close(timeout time.Duration) int {
 	deadline := time.Now().Add(timeout)
 	n := pendingUploads(s.VFS)
@@ -663,8 +679,12 @@ func (s *Stack) Close(timeout time.Duration) int {
 		n = pendingUploads(s.VFS)
 	}
 	s.VFS.Shutdown()
-	s.VFS.CleanUp()
-	return n
+	// Not VFS.CleanUp: that deletes the files still waiting too.
+	waiting, err := ClearUploaded(s.cacheDir)
+	if err != nil {
+		fs.Errorf(nil, "clear the staging cache: %v", err)
+	}
+	return max(n, waiting)
 }
 
 func pendingUploads(v *vfs.VFS) int {

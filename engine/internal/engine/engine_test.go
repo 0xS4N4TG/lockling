@@ -198,6 +198,8 @@ func newTestEngine(t *testing.T) (*Engine, client, Config) {
 	e := New(cfg)
 	srv := httptest.NewServer(e.Handler(func() {}))
 	t.Cleanup(srv.Close)
+	// A drive left connected would be picked up by the next test's engine.
+	t.Cleanup(func() { _ = e.Eject() })
 	c := client{t, srv.URL, cfg.APIToken}
 	if code := c.do("POST", "/session", map[string]string{"token": "{}"}, nil); code != 200 {
 		t.Fatalf("session: %d", code)

@@ -68,8 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if pending > 0 {
             let alert = NSAlert()
             alert.messageText = pending == 1 ? "1 file is still uploading" : "\(pending) files are still uploading"
-            alert.informativeText = "Lockling will finish these uploads before it quits, so nothing is lost. On a slow connection this can take a while."
-            alert.addButton(withTitle: "Finish and Quit")
+            alert.informativeText = "Lockling keeps uploading for up to 2 minutes before it quits. Files that don\u{2019}t finish stay on this Mac and upload the next time you open Lockling."
+            alert.addButton(withTitle: "Quit")
             alert.addButton(withTitle: "Cancel")
             NSApp.activate(ignoringOtherApps: true)
             if alert.runModal() != .alertFirstButtonReturn { return .terminateCancel }

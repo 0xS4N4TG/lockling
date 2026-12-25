@@ -286,6 +286,14 @@ func (e *Engine) SignOut() error {
 	if st != nil && st.PendingUploads() > 0 {
 		return ErrUploadsPending
 	}
+	if st == nil && vf != nil && e.cfg.CacheDir != "" {
+		// Not connected, but an earlier run may have left files to upload.
+		if n, err := storage.WaitingInCache(filepath.Join(e.cfg.CacheDir, vf.VaultID)); err != nil {
+			return err
+		} else if n > 0 {
+			return ErrUploadsPending
+		}
+	}
 	left, err := e.eject(2 * time.Minute)
 	if left > 0 {
 		return ErrUploadsPending
@@ -310,8 +318,9 @@ func (e *Engine) SignOut() error {
 var ErrStillConnected = errors.New("disconnect Lockling first")
 
 // ClearCache deletes the decrypted copies kept on this Mac. The drive must
-// be ejected, so nothing is open or waiting to upload. Offline folders stay
-// marked and download again after the next connect.
+// be ejected, so nothing is open. Files still waiting to upload stay: this
+// is their only copy. Offline folders stay marked and download again after
+// the next connect.
 func (e *Engine) ClearCache(ctx context.Context) error {
 	if _, err := e.stackOrErr(); err == nil {
 		return badRequest{ErrStillConnected}
@@ -323,7 +332,11 @@ func (e *Engine) ClearCache(ctx context.Context) error {
 	if e.cfg.CacheDir == "" || vf.VaultID == "" || strings.ContainsAny(vf.VaultID, "/\\") || vf.VaultID == "." || vf.VaultID == ".." {
 		return nil
 	}
-	return os.RemoveAll(filepath.Join(e.cfg.CacheDir, vf.VaultID))
+	dir := filepath.Join(e.cfg.CacheDir, vf.VaultID)
+	if waiting, err := storage.ClearUploaded(dir); err != nil || waiting > 0 {
+		return err
+	}
+	return os.RemoveAll(dir)
 }
 
 // removeLocalCopies deletes the decrypted cache and pin list for a vault.
@@ -873,7 +886,8 @@ func (e *Engine) TrustCurrentFiles(ctx context.Context, masterKey string) error 
 	return err
 }
 
-// Eject disconnects the drive, letting uploads finish first.
+// Eject disconnects the drive, giving uploads two minutes to finish. The
+// rest stay on this Mac and upload after the next connect.
 func (e *Engine) Eject() error {
 	_, err := e.eject(2 * time.Minute)
 	return err

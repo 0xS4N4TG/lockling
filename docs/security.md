@@ -133,7 +133,8 @@ Limits:
    them at any time, and **Sign Out** or **Remove Lockling from Finder**
    removes them all. Files on their way to and from Drive are staged in
    `~/Library/Caches/Sealdrive/` (left out of backups, cleared an hour after
-   use, deleted on sign-out). Turn on **FileVault** so the disk itself is
+   use, deleted on sign-out). Files still waiting to upload when Lockling
+   quits stay there, unencrypted, until they have uploaded. Turn on **FileVault** so the disk itself is
    encrypted.
 3. **The Finder link is a File Provider extension.** Finder talks to a
    small sandboxed extension inside the app. It holds no keys: it asks the

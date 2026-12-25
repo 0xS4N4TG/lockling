@@ -290,7 +290,8 @@ final class EngineClient: @unchecked Sendable {
         self.port = port
     }
 
-    /// Asks the engine to finish uploads and exit, then waits.
+    /// Asks the engine to exit, then waits. It gives uploads two minutes; the
+    /// rest stay in its cache and upload the next time it connects.
     func shutdown(timeout: TimeInterval) async {
         guard let p = process, p.isRunning else { return }
         _ = try? await post("/shutdown") as Empty
