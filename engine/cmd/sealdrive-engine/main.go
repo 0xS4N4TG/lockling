@@ -50,6 +50,17 @@ func main() {
 	ci := rfs.GetConfig(context.Background())
 	ci.LogLevel = rfs.LogLevelNotice
 
+	// Wait for an engine that is still closing (the app was force-quit and
+	// opened again). It has to finish before this one reads anything. The app
+	// gives a start two minutes.
+	if cfg.SupportDir != "" {
+		release, err := engine.Lock(cfg.SupportDir, 100*time.Second)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer release()
+	}
+
 	e := engine.New(cfg)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -78,9 +89,12 @@ func main() {
 	out, _ := json.Marshal(map[string]any{"port": port, "version": version})
 	fmt.Println(string(out))
 
-	// Quit when the app goes away (stdin closes) or on a signal.
+	// Quit when the app goes away (stdin closes) or on a signal. Uploads
+	// don't hold that up: what is left uploads next time. A quit from the app
+	// (POST /shutdown) is the one that gives them time.
 	go func() {
 		_, _ = io.Copy(io.Discard, in)
+		e.Hurry()
 		stop()
 	}()
 	sig := make(chan os.Signal, 1)
@@ -88,6 +102,7 @@ func main() {
 	select {
 	case <-done:
 	case <-sig:
+		e.Hurry()
 	}
 	_ = e.Eject()
 	e.CloseCloudCredentials()

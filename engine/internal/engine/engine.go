@@ -39,9 +39,15 @@ type Config struct {
 	ClientID     string `json:"clientId"`
 	ClientSecret string `json:"clientSecret"`
 	SupportDir   string `json:"supportDir"` // ~/Library/Application Support/Sealdrive
-	CacheDir     string `json:"cacheDir"`   // ~/Library/Caches/Sealdrive
-	APIToken     string `json:"apiToken"`   // bearer token for the control API
-	TopFolder    string `json:"topFolder"`  // folder in My Drive, default "Sealdrive"
+	// CacheDir is where files wait, decrypted, on their way to and from
+	// Drive. A file that hasn't uploaded may exist nowhere else, so this is
+	// not in ~/Library/Caches, which macOS and cleaner apps may empty.
+	CacheDir string `json:"cacheDir"` // ~/Library/Application Support/Sealdrive Staging
+	// OldCacheDir is where versions up to 0.1.7 kept it. What is in it moves
+	// to CacheDir on connect.
+	OldCacheDir string `json:"oldCacheDir"` // ~/Library/Caches/Sealdrive
+	APIToken    string `json:"apiToken"`    // bearer token for the control API
+	TopFolder   string `json:"topFolder"`   // folder in My Drive, default "Sealdrive"
 
 	// Development only: keep "the cloud" in a local folder. Never set by
 	// the app.
@@ -63,15 +69,18 @@ type Engine struct {
 	// reconnecting while the person unlocks) both see "not connected",
 	// both open the drive, and the second times out on the item store's
 	// file lock.
-	driveMu  sync.Mutex
-	token    string
-	tokenGen int
-	backend  *storage.Backend
-	ops      cloud.Ops
-	account  *cloud.Account
-	vf       *vault.File
-	flow     *auth.Flow
-	r2SignIn *r2SignIn
+	driveMu sync.Mutex
+	// hurry is closed when the drive must close without waiting for uploads.
+	hurry     chan struct{}
+	hurryOnce sync.Once
+	token     string
+	tokenGen  int
+	backend   *storage.Backend
+	ops       cloud.Ops
+	account   *cloud.Account
+	vf        *vault.File
+	flow      *auth.Flow
+	r2SignIn  *r2SignIn
 	// flowProvider is who the running browser sign-in (flow) is for.
 	flowProvider storage.Provider
 	b2Tidied     bool
@@ -151,7 +160,28 @@ func (c *coalesce) run(fn func()) {
 
 // New makes an engine.
 func New(cfg Config) *Engine {
-	return &Engine{cfg: cfg, ctl: gate.NewController()}
+	return &Engine{cfg: cfg, ctl: gate.NewController(), hurry: make(chan struct{})}
+}
+
+// Hurry makes the drive close without waiting for uploads, now and from here
+// on. It is for when the app is gone: nobody sees the uploads any more, and
+// when the app opens again its new engine has to wait for this one. The files
+// that are left upload then.
+func (e *Engine) Hurry() { e.hurryOnce.Do(func() { close(e.hurry) }) }
+
+// cacheDirs are the folders that may hold cached files of a vault: the one
+// in use, and the one from before it moved.
+func (e *Engine) cacheDirs(vaultID string) []string {
+	if vaultID == "" || strings.ContainsAny(vaultID, "/\\") || vaultID == "." || vaultID == ".." {
+		return nil
+	}
+	var out []string
+	for _, d := range []string{e.cfg.CacheDir, e.cfg.OldCacheDir} {
+		if d != "" {
+			out = append(out, filepath.Join(d, vaultID))
+		}
+	}
+	return out
 }
 
 // Errors the API maps to status codes.
@@ -286,12 +316,17 @@ func (e *Engine) SignOut() error {
 	if st != nil && st.PendingUploads() > 0 {
 		return ErrUploadsPending
 	}
-	if st == nil && vf != nil && e.cfg.CacheDir != "" {
-		// Not connected, but an earlier run may have left files to upload.
-		if n, err := storage.WaitingInCache(filepath.Join(e.cfg.CacheDir, vf.VaultID)); err != nil {
-			return err
-		} else if n > 0 {
-			return ErrUploadsPending
+	if vf != nil {
+		// An earlier run may have left files to upload.
+		for _, dir := range e.cacheDirs(vf.VaultID) {
+			if st != nil && dir == filepath.Join(e.cfg.CacheDir, vf.VaultID) {
+				continue // in use, and just asked
+			}
+			if n, err := storage.WaitingInCache(dir); err != nil {
+				return err
+			} else if n > 0 {
+				return ErrUploadsPending
+			}
 		}
 	}
 	left, err := e.eject(2 * time.Minute)
@@ -329,14 +364,15 @@ func (e *Engine) ClearCache(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if e.cfg.CacheDir == "" || vf.VaultID == "" || strings.ContainsAny(vf.VaultID, "/\\") || vf.VaultID == "." || vf.VaultID == ".." {
-		return nil
+	var errs []error
+	for _, dir := range e.cacheDirs(vf.VaultID) {
+		waiting, err := storage.ClearUploaded(dir)
+		if err == nil && waiting == 0 {
+			err = os.RemoveAll(dir)
+		}
+		errs = append(errs, err)
 	}
-	dir := filepath.Join(e.cfg.CacheDir, vf.VaultID)
-	if waiting, err := storage.ClearUploaded(dir); err != nil || waiting > 0 {
-		return err
-	}
-	return os.RemoveAll(dir)
+	return errors.Join(errs...)
 }
 
 // removeLocalCopies deletes the decrypted cache and pin list for a vault.
@@ -345,8 +381,8 @@ func (e *Engine) removeLocalCopies(vaultID string) error {
 		return nil
 	}
 	var errs []error
-	if e.cfg.CacheDir != "" {
-		errs = append(errs, os.RemoveAll(filepath.Join(e.cfg.CacheDir, vaultID)))
+	for _, dir := range e.cacheDirs(vaultID) {
+		errs = append(errs, os.RemoveAll(dir))
 	}
 	for _, f := range []string{e.legacyPinsFile(vaultID), e.itemsFile(vaultID)} {
 		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -730,6 +766,14 @@ func (e *Engine) Connect(ctx context.Context, o ConnectOptions) error {
 		return fail(err)
 	}
 	cacheDir := filepath.Join(e.cfg.CacheDir, vf.VaultID)
+	if e.cfg.OldCacheDir != "" {
+		// Stop if this fails: with files left behind, Finder would be told
+		// they are gone and drop its own copies.
+		if err := storage.MoveCache(filepath.Join(e.cfg.OldCacheDir, vf.VaultID), cacheDir); err != nil {
+			man.Close(0)
+			return fail(fmt.Errorf("couldn't move the files waiting to upload; nothing was deleted: %w", err))
+		}
+	}
 	t0 = time.Now()
 	var tracker gate.Tracker = man
 	if e.trackerWrap != nil {
@@ -907,8 +951,22 @@ func (e *Engine) eject(wait time.Duration) (int, error) {
 	var err error
 	left := 0
 	if st != nil {
-		e.ctl.SetPaused(false)
-		left = st.Close(wait)
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		select {
+		case <-e.hurry:
+			cancel()
+		default:
+			e.ctl.SetPaused(false)
+			go func() {
+				select {
+				case <-e.hurry:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+		}
+		left = st.CloseContext(ctx)
 	}
 	e.mu.Lock()
 	man := e.man

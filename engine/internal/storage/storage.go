@@ -672,10 +672,19 @@ func (s *Stack) DecryptPath(remote string) string {
 // Those stay in the cache, their only copy, and upload after the next Open;
 // every other decrypted copy is deleted.
 func (s *Stack) Close(timeout time.Duration) int {
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return s.CloseContext(ctx)
+}
+
+// CloseContext is Close, waiting for uploads until ctx ends.
+func (s *Stack) CloseContext(ctx context.Context) int {
 	n := pendingUploads(s.VFS)
-	for n > 0 && time.Now().Before(deadline) {
-		time.Sleep(200 * time.Millisecond)
+	for n > 0 && ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
 		n = pendingUploads(s.VFS)
 	}
 	s.VFS.Shutdown()

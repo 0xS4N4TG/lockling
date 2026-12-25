@@ -173,6 +173,7 @@ struct EngineConfig: Encodable {
     var dropboxAppKey: String
     var supportDir: String
     var cacheDir: String
+    var oldCacheDir: String
     var apiToken: String
     var topFolder: String
 }

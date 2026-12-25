@@ -140,3 +140,88 @@ func reopen(v *vfs.VFS, name string) error {
 	_, err = h.Seek(0, io.SeekEnd)
 	return errors.Join(err, h.Close())
 }
+
+// MoveCache moves a cache folder to a new place, with the files in it that
+// still have to upload. When there is already a cache at the new place, only
+// those files move, and one that is waiting at both places stays at the old
+// one too: neither may be lost. Nothing may be using either folder. It can
+// be stopped at any point and run again.
+func MoveCache(from, to string) error {
+	if _, err := os.Stat(from); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if _, err := os.Stat(to); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+			return err
+		}
+		return os.Rename(from, to)
+	} else if err != nil {
+		return err
+	}
+	// What is left after this still has to upload.
+	if _, err := ClearUploaded(from); err != nil {
+		return err
+	}
+	meta := filepath.Join(from, cacheMeta)
+	return filepath.WalkDir(meta, func(p string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(meta, p)
+		if err != nil {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		var info struct{ Dirty bool }
+		if json.Unmarshal(b, &info) != nil || !info.Dirty {
+			return nil
+		}
+		newData, newMeta := filepath.Join(to, cacheData, rel), filepath.Join(to, cacheMeta, rel)
+		if taken, err := waitingFile(newData, newMeta); err != nil || taken {
+			return err
+		}
+		for _, f := range []string{newData, newMeta} {
+			if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+				return err
+			}
+		}
+		// The note that it has to upload is at the new place before the
+		// data is, and leaves the old one last, so a file is never without.
+		if err := os.WriteFile(newMeta, b, 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(filepath.Join(from, cacheData, rel), newData); err != nil {
+			return err
+		}
+		return os.Remove(p)
+	})
+}
+
+// waitingFile says whether the cached file with this data and note still
+// has to upload.
+func waitingFile(data, meta string) (bool, error) {
+	b, err := os.ReadFile(meta)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var info struct{ Dirty bool }
+	if json.Unmarshal(b, &info) != nil || !info.Dirty {
+		return false, nil
+	}
+	_, err = os.Stat(data)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}

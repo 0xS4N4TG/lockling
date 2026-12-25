@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,5 +95,77 @@ func TestWaitingFilesReadBackOnceUploaded(t *testing.T) {
 		if o, err := s2.Crypt.NewObject(context.Background(), name); err != nil || o.Size() != int64(len(body)) {
 			t.Errorf("%s in the storage: %v, %v", name, o, err)
 		}
+	}
+}
+
+// putCached writes a cached file the way rclone lays it out.
+func putCached(t *testing.T, dir, name, body string, waiting bool) {
+	t.Helper()
+	for _, f := range [][2]string{
+		{filepath.Join(dir, cacheData, cryptName, name), body},
+		{filepath.Join(dir, cacheMeta, cryptName, name), fmt.Sprintf(`{"Size":%d,"Dirty":%v}`, len(body), waiting)},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f[0]), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f[0], []byte(f[1]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func cached(dir, name string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, cacheData, cryptName, name))
+	return string(b)
+}
+
+func wantWaiting(t *testing.T, dir string, want int) {
+	t.Helper()
+	if n, err := WaitingInCache(dir); err != nil || n != want {
+		t.Errorf("%s: %d files waiting, %v, want %d", filepath.Base(dir), n, err, want)
+	}
+}
+
+func TestMoveCache(t *testing.T) {
+	dir := t.TempDir()
+	from, to := filepath.Join(dir, "old", "v"), filepath.Join(dir, "new", "v")
+	if err := MoveCache(from, to); err != nil {
+		t.Fatalf("with no old cache: %v", err)
+	}
+	putCached(t, from, "Trip/a.jpg", "a", true)
+	if err := MoveCache(from, to); err != nil {
+		t.Fatal(err)
+	}
+	if got := cached(to, "Trip/a.jpg"); got != "a" {
+		t.Fatalf("moved file: %q", got)
+	}
+	wantWaiting(t, to, 1)
+
+	// Both places in use, as after going back to an older version.
+	putCached(t, from, "Trip/a.jpg", "another a", true) // waiting at both
+	putCached(t, from, "Trip/b.jpg", "b", true)
+	putCached(t, from, "seen.jpg", "seen", false)
+	putCached(t, from, "c.jpg", "newer c", true)
+	putCached(t, to, "c.jpg", "uploaded c", false)
+	// An earlier move that stopped after the note, before the data.
+	putCached(t, from, "d.jpg", "d", true)
+	putCached(t, to, "d.jpg", "", true)
+	if err := os.Remove(filepath.Join(to, cacheData, cryptName, "d.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // running it again changes nothing
+		if err := MoveCache(from, to); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]string{"Trip/a.jpg": "a", "Trip/b.jpg": "b", "c.jpg": "newer c", "d.jpg": "d", "seen.jpg": ""} {
+			if got := cached(to, name); got != want {
+				t.Errorf("new %s: %q, want %q", name, got, want)
+			}
+		}
+		if got := cached(from, "Trip/a.jpg"); got != "another a" {
+			t.Errorf("the file waiting at both places was lost: %q", got)
+		}
+		wantWaiting(t, to, 4)
+		wantWaiting(t, from, 1)
 	}
 }

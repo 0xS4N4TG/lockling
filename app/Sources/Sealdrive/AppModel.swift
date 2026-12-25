@@ -164,18 +164,23 @@ final class AppModel: ObservableObject {
             LegacyMount.cleanUp()
             let fm = FileManager.default
             let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sealdrive")
-            let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Sealdrive")
+            // Not in Caches, which macOS and cleaner apps may empty: a file
+            // that hasn't uploaded may exist only here. Not inside `support`
+            // either, which the Finder extension may read.
+            let staging = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sealdrive Staging")
+            // Where versions up to 0.1.7 kept it; the engine moves what is there.
+            let oldStaging = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Sealdrive")
             try? fm.createDirectory(at: support, withIntermediateDirectories: true)
-            try? fm.createDirectory(at: caches, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             // Files are staged here decrypted while they move. Keep them out of backups.
-            var cacheURL = caches
+            var cacheURL = staging
             var rv = URLResourceValues()
             rv.isExcludedFromBackup = true
             try? cacheURL.setResourceValues(rv)
             let cfg = EngineConfig(clientId: AppConfig.clientID, clientSecret: AppConfig.clientSecret,
                                    cloudflareClientId: AppConfig.cloudflareClientID, cloudflareScopes: AppConfig.cloudflareScopes,
                                    dropboxAppKey: AppConfig.dropboxAppKey,
-                                   supportDir: support.path, cacheDir: caches.path,
+                                   supportDir: support.path, cacheDir: staging.path, oldCacheDir: oldStaging.path,
                                    apiToken: engine.apiToken, topFolder: "Sealdrive")
             do {
                 try await engine.start(config: cfg)
