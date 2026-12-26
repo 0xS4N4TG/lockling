@@ -240,6 +240,20 @@ var removeAgain = 500 * time.Millisecond
 // acrossTime is how long such a move may take: it downloads the files.
 const acrossTime = 12 * time.Hour
 
+// Moving says whether p, or something it is in or that is in it, is being
+// moved. Such a move doesn't hold mu all the time. Call it within Locked.
+func (t *Tree) Moving(p string) bool {
+	if t.isHeld(p) {
+		return true
+	}
+	for q := range t.hold {
+		if strings.HasPrefix(q, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // Locked runs fn while nothing is saved, moved or deleted.
 func (t *Tree) Locked(fn func() error) error {
 	t.mu.Lock()

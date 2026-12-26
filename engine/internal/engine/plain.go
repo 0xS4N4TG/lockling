@@ -57,6 +57,10 @@ func (e *Engine) SetPlainAllowed(ctx context.Context, on bool) error {
 		}
 	}
 	err = t.Locked(func() error {
+		// A move that is under way was planned for how it was until now.
+		if t.Moving(storage.PlainFolder) {
+			return badRequest{errors.New("something is being moved to or from \"" + storage.PlainFolder + "\"; try again when it is done")}
+		}
 		// Files on their way there would end up on the other side.
 		if up.q.Under(storage.PlainFolder) {
 			if on {
