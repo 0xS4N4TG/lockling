@@ -4,13 +4,13 @@
     <title>Lockling</title>
     <link>https://actuallyopenmount.space/appcast.xml</link>
     <item>
-      <title>Lockling 0.1.7</title>
-      <pubDate>Thu, 24 Dec 2026 17:17:11 +0000</pubDate>
-      <sparkle:version>202612240218</sparkle:version>
-      <sparkle:shortVersionString>0.1.7</sparkle:shortVersionString>
+      <title>Lockling 0.1.8</title>
+      <pubDate>Sat, 26 Dec 2026 09:54:50 +0000</pubDate>
+      <sparkle:version>202612261338</sparkle:version>
+      <sparkle:shortVersionString>0.1.8</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[<ul><li>Files that aren't downloaded yet open and stream again. In earlier versions macOS refused Lockling's answer, so videos and other files over 4 MB kept loading and never opened.</li><li>Unlocking twice in quick succession no longer shows "couldn't open the Finder item list".</li></ul>]]></description>
-      <enclosure url="https://github.com/0xS4N4TG/lockling/releases/download/v0.1.7/Lockling.dmg" type="application/octet-stream" sparkle:edSignature="jF2Duih5D+jxCvg3V1w4WnDp+mK12uw+tltDcTXKX06TKz3mEF4QwCRhtnE3GyuJp64xbReiFPcNigqigiVkBg==" length="34133723" />
+      <description><![CDATA[<ul><li>Before you update: let your uploads finish, then quit Lockling. Version 0.1.7 can delete files that are still waiting to upload when it quits.</li><li>Files waiting to upload now stay on your Mac until every file in their folder is confirmed in your cloud storage. They survive quitting, a crash and a restart, and the upload carries on afterwards.</li><li>If macOS repeats a save without the file's content, Lockling no longer stores an empty file. It asks macOS to try again.</li><li>Lockling stays signed in to Google during long uploads. Before, saving its list of files could stop working after about an hour.</li><li>Making a new recovery key shows the key first. Your old key keeps working until you confirm that you saved the new one.</li><li>Deleting a folder with many levels of folders inside now works on Google Drive.</li><li>Uploads show a graph of the last five minutes, and a pause is remembered after you quit.</li><li>Experimental: copy-only backup. Lockling copies folders you choose to your cloud storage every 15 minutes and leaves the originals alone.</li><li>Experimental: an unencrypted folder. Files in "Not Encrypted" are stored as they are, so your cloud provider can read them. It is off until you turn it on in Settings.</li></ul>]]></description>
+      <enclosure url="https://github.com/0xS4N4TG/lockling/releases/download/v0.1.8/Lockling.dmg" type="application/octet-stream" sparkle:edSignature="MDmXsmcWcKIQnWe8e3SG4YOvXDJ64ToZqnq1WL1tE/g+dzbRtsS4O2oSIlr/HZ4aHIwNCcDWKjbxaH4lqKtZBQ==" length="34840709" />
     </item>
   </channel>
 </rss>
