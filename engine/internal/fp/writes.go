@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path"
 	"strings"
@@ -12,10 +13,10 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/vfs"
-	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/queue"
 )
 
 // ErrVersionChanged means the item changed since the version the caller
@@ -26,7 +27,7 @@ var ErrVersionChanged = errors.New("the item changed since this version")
 var ErrExists = errors.New("an item with that name already exists")
 
 // ErrNoRoom means Google Drive has no space for the file.
-var ErrNoRoom = errors.New("Google Drive is full")
+var ErrNoRoom = errors.New("your cloud storage is full")
 
 // Bin is the Drive bin, for items in Finder's Trash.
 type Bin interface {
@@ -71,6 +72,32 @@ type Options struct {
 	Room              func(n int64) error // nil: no quota check
 	HostName          string              // for conflicted copies
 	Now               func() time.Time
+	// Queue takes every file saved in Finder until the cloud has it. nil in
+	// tests that write through the VFS.
+	Queue *queue.Queue
+	// Hold stops uploads of anything at or under these paths until release
+	// is called. Call it without mu.
+	Hold func(paths ...string) (release func())
+	// NameFits refuses a path the provider can't store, before Finder is
+	// told that the file is saved.
+	NameFits func(p string) error
+	// Plain says whether files at a path are stored without encryption, and
+	// Fixed whether it is that folder itself. nil: there is none.
+	Plain, Fixed func(p string) bool
+	// ReadOnly: files at a path can be read and deleted, but not changed.
+	ReadOnly func(p string) bool
+	// Exposed is told what moved to where it isn't encrypted.
+	Exposed func(name string)
+	// Stayed is told that something moved, but its old copy couldn't be
+	// deleted; plain says that it is the one that isn't encrypted.
+	Stayed func(name string, plain bool)
+	// KeepOld: the cloud keeps no older versions, so a backup puts the one
+	// it replaces in the bin.
+	KeepOld bool
+	// HandoffDir: see Handoff. "" for none.
+	HandoffDir string
+	// HasSame says whether the cloud has this content at e.Path.
+	HasSame func(ctx context.Context, e queue.Entry, at string) (bool, error)
 }
 
 // SetOptions sets what the engine provides.
@@ -84,6 +111,11 @@ func (t *Tree) SetOptions(o Options) {
 		o.HostName = "this Mac"
 	}
 	t.opt = o
+}
+
+// Host is this Mac's name in names of files.
+func (t *Tree) Host() string {
+	return strings.NewReplacer("/", "-", "\x00", "").Replace(t.opt.HostName)
 }
 
 func (t *Tree) now() time.Time {
@@ -101,20 +133,43 @@ func (t *Tree) conflictName(dir, name string) string {
 	if host == "" {
 		host = "this Mac"
 	}
-	base := fmt.Sprintf("%s (conflicted copy, %s, %s)", stem, host, t.now().Format("2006-01-02 1504"))
-	return t.freeName(dir, base, ext)
+	return t.freeName(dir, stem, fmt.Sprintf(" (conflicted copy, %s, %s)", host, t.now().Format("2006-01-02 1504")), ext)
 }
 
-func (t *Tree) freeName(dir, stem, ext string) string {
-	for i := 1; ; i++ {
-		n := stem + ext
-		if i > 1 {
-			n = fmt.Sprintf("%s %d%s", stem, i, ext)
-		}
-		if _, err := t.V.Stat(join(dir, n)); err != nil {
-			return n
+// freeName returns a name in dir that nothing has: stem, what was added to
+// it, a number if needed, and ext. A name that gets too long for the Mac or
+// the provider that way loses the end of its stem, or it could never upload.
+func (t *Tree) freeName(dir, stem, added, ext string) string {
+	if stem == "" || len(ext) > 32 {
+		stem, ext = stem+ext, "" // a hidden file, or just a dot in a long name
+	}
+	for _, added := range []string{added, ""} { // "": deep in a path that is full
+		for i := 1; ; i++ {
+			end := added + ext
+			if i > 1 {
+				end = fmt.Sprintf("%s %d%s", added, i, ext)
+			}
+			n, ok := t.shorten(dir, stem, end)
+			if !ok {
+				break
+			}
+			if !t.taken(join(dir, n)) {
+				return n
+			}
 		}
 	}
+	return stem + added + ext
+}
+
+// shorten cuts stem until the name fits.
+func (t *Tree) shorten(dir, stem, end string) (string, bool) {
+	for r := []rune(stem); len(r) > 0; r = r[:len(r)-1] {
+		n := string(r) + end
+		if len(n) <= 255 && t.fits(join(dir, n)) == nil {
+			return n, true
+		}
+	}
+	return "", false
 }
 
 func (t *Tree) parentDir(id string) (*Record, error) {
@@ -131,6 +186,14 @@ func (t *Tree) parentDir(id string) (*Record, error) {
 	return p, nil
 }
 
+// fits is validName for a whole path, with the provider's limits.
+func (t *Tree) fits(p string) error {
+	if t.opt.NameFits == nil {
+		return nil
+	}
+	return t.opt.NameFits(p)
+}
+
 func validName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 		return fmt.Errorf("%q isn't a valid name", name)
@@ -138,14 +201,8 @@ func validName(name string) error {
 	return nil
 }
 
-// writeFile writes body to p through the VFS, so it goes through the
-// cache and the upload gate like any other write.
-func (t *Tree) writeFile(p string, body io.Reader, size int64, mod time.Time) error {
-	if t.opt.Room != nil && size > 0 {
-		if err := t.opt.Room(size); err != nil {
-			return err
-		}
-	}
+// writeVFS writes body to p through the VFS (without an upload queue).
+func (t *Tree) writeVFS(p string, body io.Reader, mod time.Time) error {
 	h, err := t.V.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
@@ -226,8 +283,25 @@ func (t *Tree) Renew(ids []string) (int, error) {
 // CreateFile adds a new file to a folder. If the name is taken it is
 // saved as a conflicted copy instead, never over the other file.
 func (t *Tree) CreateFile(ctx context.Context, parent, name string, body io.Reader, size int64, mod time.Time) (*Record, error) {
+	r, err := t.createFile(ctx, parent, name, body, size, mod)
+	if err != nil {
+		return nil, err
+	}
+	return r, t.settle()
+}
+
+func (t *Tree) createFile(ctx context.Context, parent, name string, body io.Reader, size int64, mod time.Time) (*Record, error) {
 	if err := validName(name); err != nil {
 		return nil, err
+	}
+	in, err := t.receive(name, body, size, mod)
+	if err != nil {
+		return nil, err
+	}
+	defer in.discard()
+	isSame := ""
+	if dir, err := t.parentDir(parent); err == nil && t.same(ctx, join(dir.Path, name), in) {
+		isSame = join(dir.Path, name)
 	}
 	t.mu.Lock()
 	t.writeGen++ // a sync listing taken before this is stale
@@ -236,12 +310,21 @@ func (t *Tree) CreateFile(ctx context.Context, parent, name string, body io.Read
 	if err != nil {
 		return nil, err
 	}
-	if _, err := t.V.Stat(join(dir.Path, name)); err == nil {
+	if t.taken(join(dir.Path, name)) {
+		if isSame == join(dir.Path, name) {
+			if err := t.noteWritten(ctx, dir, name); err != nil {
+				return nil, err
+			}
+			return t.S.ByPath(isSame)
+		}
 		name = t.conflictName(dir.Path, name)
 	}
 	p := join(dir.Path, name)
 	delete(t.tomb, p) // a new item at a just-deleted path is real
-	if err := t.writeFile(p, body, size, mod); err != nil {
+	if err := t.fits(p); err != nil {
+		return nil, err
+	}
+	if err := t.writeFile(p, in, ""); err != nil {
 		return nil, err
 	}
 	if err := t.noteWritten(ctx, dir, name); err != nil {
@@ -254,24 +337,60 @@ func (t *Tree) CreateFile(ctx context.Context, parent, name string, body io.Read
 // Listing the whole folder again after every new file made adding n files
 // to a folder cost n*n. Call with mu held.
 func (t *Tree) noteWritten(ctx context.Context, dir *Record, name string) error {
-	n, err := t.V.Stat(join(dir.Path, name))
-	if err != nil {
+	p := join(dir.Path, name)
+	var e entry
+	q, queued := t.queued(p)
+	if queued {
+		e = queuedEntry(q)
+	} else {
+		n, err := t.V.Stat(p)
+		if err != nil {
+			return err
+		}
+		e = nodeEntry(ctx, n)
+	}
+	if _, err := t.apply([]listing{{rec: dir, entries: []entry{e}, partial: true}}); err != nil {
 		return err
 	}
-	_, err = t.apply([]listing{{rec: dir, entries: []entry{nodeEntry(ctx, n)}, partial: true}})
-	return err
+	if queued {
+		return t.setQueued(p, q.Waiting(), true)
+	}
+	return nil
 }
 
 // WriteContent replaces a file's content. When base isn't the current
 // content version the new content is kept as a conflicted copy next to
 // it and the file itself is left alone; conflict then names the copy.
 func (t *Tree) WriteContent(ctx context.Context, id, base string, body io.Reader, size int64, mod time.Time) (r *Record, conflict *Record, err error) {
-	t.mu.Lock()
-	t.writeGen++ // a sync listing taken before this is stale
-	defer t.mu.Unlock()
+	r, conflict, err = t.writeContent(ctx, id, base, body, size, mod)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r, conflict, t.settle()
+}
+
+func (t *Tree) writeContent(ctx context.Context, id, base string, body io.Reader, size int64, mod time.Time) (r *Record, conflict *Record, err error) {
 	cur, err := t.S.Get(id)
 	if err != nil {
 		return nil, nil, err
+	}
+	in, err := t.receive(cur.Name, body, size, mod)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer in.discard()
+	isSame := ""
+	if base != "" && base != cur.ContentVersion && t.same(ctx, cur.Path, in) {
+		isSame = cur.Path // sent again: this Mac's own edit is there already
+	}
+	t.mu.Lock()
+	t.writeGen++ // a sync listing taken before this is stale
+	defer t.mu.Unlock()
+	if cur, err = t.settled(id); err != nil {
+		return nil, nil, err
+	}
+	if isSame != "" && isSame == cur.Path && cur.Parent != TrashID {
+		return cur, nil, nil
 	}
 	if cur.Dir || cur.Parent == TrashID {
 		return nil, nil, fmt.Errorf("%w: not a file in the drive", ErrNoSuchItem)
@@ -284,7 +403,10 @@ func (t *Tree) WriteContent(ctx context.Context, id, base string, body io.Reader
 		name := t.conflictName(dir.Path, cur.Name)
 		p := join(dir.Path, name)
 		delete(t.tomb, p) // a new item at a just-deleted path is real
-		if err := t.writeFile(p, body, size, mod); err != nil {
+		if err := t.fits(p); err != nil {
+			return nil, nil, err
+		}
+		if err := t.writeFile(p, in, ""); err != nil {
 			return nil, nil, err
 		}
 		if err := t.noteWritten(ctx, dir, name); err != nil {
@@ -297,7 +419,13 @@ func (t *Tree) WriteContent(ctx context.Context, id, base string, body io.Reader
 		now, err := t.S.Get(id)
 		return now, c, err
 	}
-	if err := t.writeFile(cur.Path, body, size, mod); err != nil {
+	version := t.cloudVersion(ctx, cur)
+	if _, ok := t.queued(cur.Path); cur.Unsent && !ok && version != "" {
+		// Sent again from Finder's copy after the queue lost it. What it
+		// was an edit of went with the queue.
+		version = queue.Unknown
+	}
+	if err := t.writeFile(cur.Path, in, version); err != nil {
 		return nil, nil, err
 	}
 	if err := t.noteWritten(ctx, dir, cur.Name); err != nil {
@@ -305,6 +433,24 @@ func (t *Tree) WriteContent(ctx context.Context, id, base string, body io.Reader
 	}
 	r, err = t.bump(id, cur.Gen)
 	return r, nil, err
+}
+
+// mkdirWait is how long a new folder may take.
+var mkdirWait = 25 * time.Second
+
+// ErrOffline means the cloud didn't answer in time.
+var ErrOffline = errors.New("the cloud storage can't be reached right now")
+
+// waitHeld waits until a held path is let go, or d has passed. Call with mu
+// held.
+func (t *Tree) waitHeld(d time.Duration) {
+	timer := time.AfterFunc(d, func() {
+		t.mu.Lock()
+		t.held.Broadcast()
+		t.mu.Unlock()
+	})
+	t.held.Wait()
+	timer.Stop()
 }
 
 // MakeDir creates a folder, or returns the one already there. The Drive
@@ -321,6 +467,7 @@ func (t *Tree) MakeDir(ctx context.Context, parent, name string) (*Record, error
 		p   string
 		err error
 	)
+	began := time.Now()
 	for {
 		if dir, err = t.parentDir(parent); err != nil {
 			t.mu.Unlock()
@@ -330,24 +477,47 @@ func (t *Tree) MakeDir(ctx context.Context, parent, name string) (*Record, error
 		if !t.isHeld(p) {
 			break
 		}
-		t.held.Wait()
+		if time.Since(began) > mkdirWait {
+			t.mu.Unlock()
+			return nil, ErrOffline // an earlier try still runs
+		}
+		t.waitHeld(time.Second)
+	}
+	if err := t.fits(p); err != nil {
+		t.mu.Unlock()
+		return nil, err
 	}
 	delete(t.tomb, p) // a new item at a just-deleted path is real
 	t.hold[p]++
 	t.mu.Unlock()
 
-	if n, serr := t.V.Stat(p); serr == nil {
-		if !n.IsDir() {
-			err = ErrExists
+	// Without a network this takes many minutes to fail. Finder then stands
+	// still; told that the cloud can't be reached it tries again by itself.
+	made := make(chan error, 1)
+	go func() {
+		var err error
+		if n, serr := t.V.Stat(p); serr == nil {
+			if !n.IsDir() {
+				err = ErrExists
+			}
+		} else {
+			err = t.V.Mkdir(p, 0o700)
 		}
-	} else {
-		err = t.V.Mkdir(p, 0o700)
+		t.mu.Lock()
+		t.writeGen++
+		t.unhold(p)
+		t.mu.Unlock()
+		made <- err
+	}()
+	select {
+	case err = <-made:
+	case <-time.After(mkdirWait):
+		return nil, ErrOffline
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.writeGen++
-	t.unhold(p)
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +568,9 @@ func (t *Tree) Update(ctx context.Context, id string, c ItemChange) (*Record, er
 	case cur.Parent == TrashID:
 		return cur, nil // renaming inside the bin isn't supported; keep as is
 	}
+	if (parent != cur.Parent || name != cur.Name) && t.fixed(cur.Path) {
+		return nil, ErrFixed
+	}
 
 	if parent != cur.Parent || name != cur.Name {
 		if err := t.move(id, parent, name); err != nil {
@@ -409,8 +582,19 @@ func (t *Tree) Update(ctx context.Context, id string, c ItemChange) (*Record, er
 	}
 	if c.ModTime != nil && !cur.Dir && cur.Parent != TrashID && !c.ModTime.Equal(cur.ModTime) {
 		// Setting the time is a Drive call for an uploaded file: no mu.
-		if n, err := t.V.Stat(cur.Path); err == nil {
-			_ = n.SetModTime(*c.ModTime)
+		q, ok := t.queued(cur.Path)
+		if ok {
+			if err := t.opt.Queue.SetModTime(cur.Path, *c.ModTime); err != nil {
+				return nil, err
+			}
+			if !q.Waiting() {
+				Forget(t.V, cur.Path) // it uploaded without the VFS
+			}
+		}
+		if !ok || !q.Waiting() {
+			if n, err := t.V.Stat(cur.Path); err == nil {
+				_ = n.SetModTime(*c.ModTime)
+			}
 		}
 		t.mu.Lock()
 		t.writeGen++
@@ -467,17 +651,22 @@ func (t *Tree) move(id, parent, name string) error {
 		t.mu.Unlock()
 		return ErrExists
 	}
+	if err := t.fits(np); err != nil {
+		t.mu.Unlock()
+		return err
+	}
 	t.hold[op]++
 	t.hold[np]++
 	t.mu.Unlock()
 
+	across := t.across(op, np)
 	var err error
-	if _, serr := t.V.Stat(np); serr == nil && !strings.EqualFold(np, op) {
-		err = ErrExists
-	} else if t.renameFn != nil {
-		err = t.renameFn(op, np)
+	if across {
+		ctx, cancel := context.WithTimeout(context.Background(), acrossTime)
+		err = t.moveAcross(ctx, op, np)
+		cancel()
 	} else {
-		err = t.V.Rename(op, np)
+		err = t.moveStored(op, np)
 	}
 
 	t.mu.Lock()
@@ -486,6 +675,9 @@ func (t *Tree) move(id, parent, name string) error {
 	t.unhold(op, np)
 	if err != nil {
 		return err
+	}
+	if across && t.plain(np) && t.opt.Exposed != nil {
+		t.opt.Exposed(name)
 	}
 	return t.S.db.Update(func(tx *bolt.Tx) error {
 		r, err := getRecord(tx, id)
@@ -504,6 +696,11 @@ func (t *Tree) move(id, parent, name string) error {
 				return err
 			}
 		}
+		if across {
+			if err := anew(tx, r); err != nil {
+				return err
+			}
+		}
 		return journal(tx, r.ID, false)
 	})
 }
@@ -519,60 +716,13 @@ func slot(sem chan struct{}, fn func() error) error {
 	return fn()
 }
 
-// uploadingUnder says whether a file at p or below it is waiting to upload
-// or uploading. When it can't tell, it says yes.
-func uploadingUnder(ctx context.Context, v *vfs.VFS, p string) bool {
-	if pendingUploads(v) == 0 {
-		return false
-	}
-	call := rc.Calls.Get("vfs/queue")
-	if call == nil {
-		return true
-	}
-	out, err := call.Fn(ctx, rc.Params{"fs": fs.ConfigString(v.Fs())})
-	if err != nil {
-		return true
-	}
-	q, ok := out["queue"].([]writeback.QueueInfo)
-	if !ok {
-		return true
-	}
-	for _, it := range q {
-		name := strings.Trim(it.Name, "/")
-		if p == "" || name == p || strings.HasPrefix(name, p+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func pendingUploads(v *vfs.VFS) int {
-	dc, ok := v.Stats()["diskCache"].(rc.Params)
-	if !ok {
-		return 1 // unknown: assume busy
-	}
-	n := 0
-	for _, k := range []string{"uploadsInProgress", "uploadsQueued"} {
-		switch x := dc[k].(type) {
-		case int:
-			n += x
-		case int64:
-			n += int(x)
-		default:
-			return 1
-		}
-	}
-	return n
-}
-
 // RemovePath deletes a file or folder from the drive, into the Drive bin.
 //
 // A folder goes in one Drive call (the backend's purge, which the
 // integrity list records as every file under it being deleted), and comes
-// back whole on restore. That skips the VFS, so it is only used when no
-// file under the folder is still uploading; otherwise, and for backends
-// without purge, every file is removed through the VFS, removeWorkers at
-// a time. sem bounds the Drive calls across everything sharing it; nil
+// back whole on restore. Uploads into it must be held off meanwhile. For
+// backends without purge every file is removed through the VFS,
+// removeWorkers at a time. sem bounds the Drive calls across everything sharing it; nil
 // makes one for this call.
 func RemovePath(ctx context.Context, v *vfs.VFS, p string, sem chan struct{}) error {
 	if sem == nil {
@@ -590,7 +740,7 @@ func RemovePath(ctx context.Context, v *vfs.VFS, p string, sem chan struct{}) er
 	if !ok {
 		return slot(sem, n.RemoveAll)
 	}
-	if purge := v.Fs().Features().Purge; purge != nil && p != "" && !uploadingUnder(ctx, v, p) {
+	if purge := v.Fs().Features().Purge; purge != nil && p != "" {
 		err := slot(sem, func() error { return purge(ctx, p) })
 		if err == nil || errors.Is(err, fs.ErrorDirNotFound) {
 			forgetDir(v, p)
@@ -679,7 +829,10 @@ func (t *Tree) Trash(ctx context.Context, id string) error {
 // tombstone is lifted, so the next listing shows it again.
 func (t *Tree) TrashMany(ctx context.Context, ids []string) map[string]error {
 	errs := map[string]error{}
-	type job struct{ id, path string }
+	type job struct {
+		id, path string
+		was      []*Record
+	}
 	var jobs []job
 
 	t.mu.Lock()
@@ -695,21 +848,25 @@ func (t *Tree) TrashMany(ctx context.Context, ids []string) map[string]error {
 			continue
 		}
 		cur, err := t.settled(id)
+		if err == nil && cur.Parent != TrashID && t.fixed(cur.Path) {
+			err = ErrFixed
+		}
 		if err != nil {
 			errs[id] = err
 			continue
 		}
 		if cur.Parent != TrashID {
-			jobs = append(jobs, job{id, cur.Path})
+			jobs = append(jobs, job{id: id, path: cur.Path})
 		}
 	}
 	now := t.now()
 	err := t.S.db.Update(func(tx *bolt.Tx) error {
-		for _, j := range jobs {
+		for i, j := range jobs {
 			r, err := getRecord(tx, j.id)
 			if err != nil {
 				continue // inside a folder that went in this same batch
 			}
+			jobs[i].was = withInside(tx, r)
 			// Without a bin (the local test backend) deleting is final.
 			if t.opt.Bin == nil {
 				err = remove(tx, r)
@@ -747,10 +904,13 @@ func (t *Tree) TrashMany(ctx context.Context, ids []string) map[string]error {
 		go func(j job) {
 			defer wg.Done()
 			if err := t.removeRemote(ctx, j.path, sem); err != nil {
+				t.putBack(j.path, j.was)
 				emu.Lock()
 				errs[j.id] = err
 				emu.Unlock()
+				return
 			}
+			t.bindQueued(j.id, j.path)
 		}(j)
 	}
 	wg.Wait()
@@ -784,7 +944,7 @@ const tombFor = 2 * time.Minute
 func (t *Tree) removeRemote(ctx context.Context, p string, sem chan struct{}) error {
 	err := ctx.Err()
 	if err == nil {
-		err = RemovePath(ctx, t.V, p, sem)
+		err = RemoveQueued(ctx, t.V, p, sem, t.opt)
 	}
 	if err != nil && !errors.Is(err, vfs.ENOENT) {
 		t.mu.Lock()
@@ -824,6 +984,7 @@ func (t *Tree) Delete(ctx context.Context, id, base string) error {
 	if err != nil {
 		return err
 	}
+	base = strings.TrimSuffix(base, "-w")
 	if base != "" && base != cur.ContentVersion && base != cur.MetaVersion {
 		return ErrVersionChanged
 	}
@@ -851,12 +1012,18 @@ func (t *Tree) Delete(ctx context.Context, id, base string) error {
 		t.mu.Unlock()
 		return nil // gone, or binned, while this waited
 	}
+	if t.fixed(cur.Path) {
+		t.mu.Unlock()
+		return ErrFixed
+	}
 	p := cur.Path
+	var was []*Record
 	err = t.S.db.Update(func(tx *bolt.Tx) error {
 		r, err := getRecord(tx, id)
 		if err != nil {
 			return nil
 		}
+		was = withInside(tx, r)
 		return remove(tx, r)
 	})
 	if err == nil {
@@ -866,7 +1033,73 @@ func (t *Tree) Delete(ctx context.Context, id, base string) error {
 	if err != nil {
 		return err
 	}
-	return t.removeRemote(ctx, p, nil)
+	if err := t.removeRemote(ctx, p, nil); err != nil {
+		t.putBack(p, was)
+		return err
+	}
+	return nil
+}
+
+// withInside returns r and the records inside it, outer ones first.
+func withInside(tx *bolt.Tx, r *Record) []*Record {
+	c := *r
+	out := []*Record{&c}
+	if r.Dir {
+		for _, id := range childIDs(tx, r.ID) {
+			if kid, err := getRecord(tx, id); err == nil {
+				out = append(out, withInside(tx, kid)...)
+			}
+		}
+	}
+	return out
+}
+
+// putBack shows an item again that couldn't be deleted, with what is in it.
+// Without this it would look lost until the whole drive is listed. Part of a
+// folder may be gone all the same, so it is listed too.
+func (t *Tree) putBack(p string, was []*Record) {
+	if len(was) == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.writeGen++
+	t.unbury(p)
+	err := t.S.db.Update(func(tx *bolt.Tx) error {
+		for _, r := range was {
+			if tx.Bucket(bPaths).Get([]byte(r.Path)) != nil {
+				continue // something is there again
+			}
+			if up, err := getRecord(tx, r.Parent); err != nil || !up.Dir || up.Parent == TrashID {
+				continue
+			}
+			if now, err := getRecord(tx, r.ID); err == nil { // in the bin
+				if err := unlink(tx, now); err != nil {
+					return err
+				}
+			}
+			if err := putRecord(tx, r, ""); err != nil {
+				return err
+			}
+			if err := journal(tx, r.ID, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	t.mu.Unlock()
+	if err != nil {
+		log.Printf("show an item again that couldn't be deleted: %v", err)
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		Forget(t.V, p)
+		ids := []string{was[0].Parent}
+		if was[0].Dir {
+			ids = append(ids, was[0].ID)
+		}
+		_ = t.sync(ctx, ids, false)
+	}()
 }
 
 func (t *Tree) restore(ctx context.Context, cur *Record, parent, name string) (*Record, error) {

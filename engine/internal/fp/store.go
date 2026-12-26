@@ -30,19 +30,34 @@ const TrashID = "trash"
 
 // Record is one file or folder as the item store knows it.
 type Record struct {
-	ID             string    `json:"id"`
-	Parent         string    `json:"parent"`
-	Name           string    `json:"name"`
-	Path           string    `json:"path"` // decrypted path inside the drive, "" for the root
-	Dir            bool      `json:"dir"`
-	Size           int64     `json:"size"`
-	ModTime        time.Time `json:"modTime"`
-	DriveID        string    `json:"driveId,omitempty"` // ID of the encrypted object in Drive, when the backend has IDs
-	MD5            string    `json:"md5,omitempty"`     // MD5 of the encrypted object, when Drive gives it
-	Gen            uint64    `json:"gen"`               // bumped when the content changes
-	Pinned         bool      `json:"pinned,omitempty"`  // Keep Downloaded
-	Trashed        time.Time `json:"trashed,omitempty"` // when it went to the Drive bin (items under TrashID)
-	Origin         string    `json:"origin,omitempty"`  // path it had before it went to the bin
+	ID      string    `json:"id"`
+	Parent  string    `json:"parent"`
+	Name    string    `json:"name"`
+	Path    string    `json:"path"` // decrypted path inside the drive, "" for the root
+	Dir     bool      `json:"dir"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"modTime"`
+	DriveID string    `json:"driveId,omitempty"` // ID of the encrypted object in Drive, when the backend has IDs
+	MD5     string    `json:"md5,omitempty"`     // MD5 of the encrypted object, when Drive gives it
+	Gen     uint64    `json:"gen"`               // bumped when the content changes
+	Pinned  bool      `json:"pinned,omitempty"`  // Keep Downloaded
+	Trashed time.Time `json:"trashed,omitempty"` // when it went to the Drive bin (items under TrashID)
+	Origin  string    `json:"origin,omitempty"`  // path it had before it went to the bin
+	// Tag names the version in the cloud that this record describes (see
+	// queue.TagOf). An edit of it replaces that version and no other.
+	Tag string `json:"tag,omitempty"`
+	// Unsent: the cloud isn't proven to have this content. It is kept here
+	// and not only worked out from the upload queue, so that losing the
+	// queue can't make the file look deleted: Finder still has its copy.
+	Unsent bool `json:"unsent,omitempty"`
+	// InQueue: the upload queue has it, maybe only until the rest of its
+	// folder is in the cloud.
+	InQueue bool `json:"inQueue,omitempty"`
+	// From names the version of the file on this Mac that this is a backup
+	// of, and the content here that came from it (see CopyOriginal).
+	From string `json:"from,omitempty"`
+	// Kept is when the version before this one was last put in the bin.
+	Kept           time.Time `json:"kept,omitzero"`
 	ContentVersion string    `json:"contentVersion"`
 	MetaVersion    string    `json:"metadataVersion"`
 }
@@ -492,6 +507,13 @@ type Item struct {
 	Pinned          bool       `json:"pinned"`
 	Trashed         *time.Time `json:"trashed,omitempty"`
 	NoTrash         bool       `json:"noTrash,omitempty"`
+	// Fixed: it can't be renamed, moved or deleted.
+	Fixed bool `json:"fixed,omitempty"`
+	// ReadOnly: it can be read and deleted, but not changed.
+	ReadOnly bool `json:"readOnly,omitempty"`
+	// Waiting: it, or another file of its top-level folder, isn't in the
+	// cloud yet. macOS keeps its own copy meanwhile.
+	Waiting bool `json:"waiting,omitempty"`
 }
 
 // Item returns the record as the extension sees it.

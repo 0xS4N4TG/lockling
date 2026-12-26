@@ -135,7 +135,7 @@ func readDrive(t *testing.T, e *Engine, name string) []byte {
 		t.Fatal(err)
 	}
 	st.VFS.FlushDirCache()
-	b, err := st.VFS.ReadFile(name)
+	b, err := load(e, name)
 	if err != nil {
 		t.Fatalf("read %s: %v", name, err)
 	}
@@ -180,9 +180,9 @@ func TestRecentlyDeletedEndToEnd(t *testing.T) {
 		other := []byte("other file, first version")
 		_ = st.VFS.MkdirAll("Projects/sub", 0o777)
 		_ = st.VFS.MkdirAll("Projects/Empty", 0o777)
-		_ = st.VFS.WriteFile("Projects/notes.txt", notes, 0o666)
-		_ = st.VFS.WriteFile("Projects/sub/deep.bin", deep, 0o666)
-		_ = st.VFS.WriteFile("Other.txt", other, 0o666)
+		save(t, e1, "Projects/notes.txt", notes)
+		save(t, e1, "Projects/sub/deep.bin", deep)
+		save(t, e1, "Other.txt", other)
 		waitFor(t, "the files to reach storage", func() bool { return len(v.under("Sealdrive/data")) >= 3 })
 		waitIdle(t, c1)
 
@@ -270,7 +270,7 @@ func TestRecentlyDeletedEndToEnd(t *testing.T) {
 
 		// Restore onto a name that is taken, here by a file still uploading:
 		// nothing is overwritten.
-		_ = st2.VFS.WriteFile("Other.txt", []byte("newer file"), 0o666)
+		save(t, e2, "Other.txt", []byte("newer file"))
 		other1 := trashItem(t, c2, "Other.txt")
 		if code := c2.do("POST", "/trash/restore", map[string]string{"id": other1.ID}, nil); code != 200 {
 			t.Fatalf("restore other: %d", code)
@@ -292,9 +292,9 @@ func TestRecentlyDeletedEndToEnd(t *testing.T) {
 		waitIdle(t, c2)
 
 		// Delete forever, one and many.
-		_ = st2.VFS.WriteFile("a.txt", []byte("a"), 0o666)
-		_ = st2.VFS.WriteFile("b.txt", []byte("b"), 0o666)
-		_ = st2.VFS.WriteFile("c.txt", []byte("c"), 0o666)
+		save(t, e2, "a.txt", []byte("a"))
+		save(t, e2, "b.txt", []byte("b"))
+		save(t, e2, "c.txt", []byte("c"))
 		waitIdle(t, c2)
 		var failed struct{ Failed []DeleteFailure }
 		if code := c2.do("POST", "/files/delete", map[string]any{"paths": []string{"a.txt", "b.txt", "c.txt"}}, &failed); code != 200 || len(failed.Failed) != 0 {
@@ -321,7 +321,7 @@ func TestRecentlyDeletedEndToEnd(t *testing.T) {
 		}
 
 		// After 30 days the engine empties Recently Deleted by itself.
-		_ = st2.VFS.WriteFile("old.txt", []byte("old"), 0o666)
+		save(t, e2, "old.txt", []byte("old"))
 		waitIdle(t, c2)
 		c2.do("POST", "/files/delete", map[string]string{"path": "old.txt"}, nil)
 		waitFor(t, "old.txt in Recently Deleted", func() bool { return len(trashList(t, c2)) == 1 })

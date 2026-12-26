@@ -123,10 +123,14 @@ func (b *Bucket) Fs(name, root string) fs.Fs {
 	return f
 }
 
-func (f *filesystem) Name() string             { return f.name }
-func (f *filesystem) Root() string             { return f.root }
-func (f *filesystem) String() string           { return "Cloudflare R2: " + f.root }
-func (f *filesystem) Precision() time.Duration { return fs.ModTimeNotSupported }
+func (f *filesystem) Name() string   { return f.name }
+func (f *filesystem) Root() string   { return f.root }
+func (f *filesystem) String() string { return "Cloudflare R2: " + f.root }
+
+// Precision: R2 keeps the time of the upload. It can't be set, but it tells
+// two versions apart; without it a cached copy of the same size would pass
+// for the new version.
+func (f *filesystem) Precision() time.Duration { return time.Second }
 func (f *filesystem) Hashes() hash.Set         { return hash.Set(hash.MD5) }
 func (f *filesystem) Features() *fs.Features   { return f.features }
 
@@ -160,7 +164,7 @@ func (f *filesystem) List(ctx context.Context, dir string) (fs.DirEntries, error
 			if name != directoryMarker {
 				entries = append(entries, &object{
 					f: f, remote: path.Join(dir, name), size: aws.ToInt64(item.Size),
-					etag: aws.ToString(item.ETag), modified: aws.ToTime(item.LastModified),
+					etag: aws.ToString(item.ETag), modified: aws.ToTime(item.LastModified).Truncate(time.Second),
 				})
 			}
 		}
@@ -191,7 +195,7 @@ func (f *filesystem) NewObject(ctx context.Context, remote string) (fs.Object, e
 		return nil, objectError(err)
 	}
 	return &object{f: f, remote: remote, size: aws.ToInt64(out.ContentLength),
-		etag: aws.ToString(out.ETag), modified: aws.ToTime(out.LastModified)}, nil
+		etag: aws.ToString(out.ETag), modified: aws.ToTime(out.LastModified).Truncate(time.Second)}, nil
 }
 
 func (f *filesystem) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
@@ -230,7 +234,7 @@ func (f *filesystem) Copy(ctx context.Context, src fs.Object, remote string) (fs
 		return nil, errors.New("Cloudflare did not confirm the copy")
 	}
 	return &object{f: f, remote: remote, size: o.Size(), etag: aws.ToString(out.CopyObjectResult.ETag),
-		modified: aws.ToTime(out.CopyObjectResult.LastModified)}, nil
+		modified: aws.ToTime(out.CopyObjectResult.LastModified).Truncate(time.Second)}, nil
 }
 
 func (f *filesystem) Mkdir(ctx context.Context, dir string) error {
@@ -285,6 +289,9 @@ func (o *object) Size() int64                                 { return o.size }
 func (o *object) ModTime(context.Context) time.Time           { return o.modified }
 func (o *object) Storable() bool                              { return true }
 func (o *object) SetModTime(context.Context, time.Time) error { return fs.ErrorCantSetModTime }
+
+// ETag is R2's name for this version of the object.
+func (o *object) ETag() string { return strings.Trim(o.etag, "\"") }
 
 func (o *object) Hash(_ context.Context, typ hash.Type) (string, error) {
 	if typ != hash.MD5 {
@@ -346,7 +353,7 @@ func (o *object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, _ 
 	if err != nil {
 		return fmt.Errorf("upload encrypted object to R2: %w", err)
 	}
-	o.size, o.etag, o.modified = size, aws.ToString(out.ETag), time.Now()
+	o.size, o.etag, o.modified = size, aws.ToString(out.ETag), time.Now().Truncate(time.Second)
 	return nil
 }
 

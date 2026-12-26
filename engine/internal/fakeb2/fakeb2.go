@@ -32,6 +32,8 @@ type Server struct {
 	// NamePrefix limits the key to file names with this prefix.
 	NamePrefix string
 
+	large map[string]*file
+	parts map[string]map[int][]byte
 	mu    sync.Mutex
 	files []*file // every version, in upload order
 	next  int
@@ -42,6 +44,7 @@ type Server struct {
 }
 
 type file struct {
+	large    bool
 	id, name string
 	data     []byte
 	ts       int64
@@ -56,7 +59,8 @@ func New(keyID, key, bucket string) *Server {
 		KeyID: keyID, Key: key, Bucket: bucket, BucketID: "bucket-id-1",
 		Capabilities: []string{"listBuckets", "listFiles", "readFiles", "writeFiles", "deleteFiles"},
 		Calls:        map[string]int{},
-		next:         1,
+		large:        map[string]*file{}, parts: map[string]map[int][]byte{},
+		next: 1,
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
@@ -150,10 +154,14 @@ func reply(w http.ResponseWriter, v any) {
 }
 
 func (s *Server) fileJSON(f *file) map[string]any {
+	sha := sum(f.data)
+	if f.large {
+		sha = "none"
+	}
 	return map[string]any{
 		"fileId": f.id, "fileName": f.name, "action": f.action, "accountId": "acct-1",
 		"bucketId": s.BucketID, "contentLength": len(f.data), "size": len(f.data),
-		"uploadTimestamp": f.ts, "contentSha1": sum(f.data), "contentType": f.ctype, "fileInfo": f.info,
+		"uploadTimestamp": f.ts, "contentSha1": sha, "contentType": f.ctype, "fileInfo": f.info,
 	}
 }
 
@@ -203,6 +211,58 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case strings.HasPrefix(route, "/uploadpart/"):
+		id := strings.TrimPrefix(route, "/uploadpart/")
+		n, _ := strconv.Atoi(r.Header.Get("X-Bz-Part-Number"))
+		s.mu.Unlock()
+		body, err := io.ReadAll(r.Body)
+		s.mu.Lock()
+		if err != nil || len(body) < 40 && r.Header.Get("X-Bz-Content-Sha1") == "hex_digits_at_end" {
+			fail(w, 400, "bad_request", "short")
+			return
+		}
+		if r.Header.Get("X-Bz-Content-Sha1") == "hex_digits_at_end" {
+			body = body[:len(body)-40]
+		}
+		s.parts[id][n] = body
+		reply(w, map[string]any{"fileId": id, "partNumber": n, "contentLength": len(body), "contentSha1": sum(body)})
+	case route == "/b2api/v1/b2_start_large_file":
+		var raw struct {
+			FileName, ContentType string
+			FileInfo              map[string]string
+		}
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		f := &file{id: fmt.Sprintf("id%06d", s.next), name: raw.FileName, action: "upload", ctype: raw.ContentType, info: raw.FileInfo}
+		s.next++
+		s.large[f.id], s.parts[f.id] = f, map[int][]byte{}
+		reply(w, s.fileJSON(f))
+	case route == "/b2api/v1/b2_get_upload_part_url":
+		var raw map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		reply(w, map[string]any{"fileId": raw["fileId"], "uploadUrl": s.URL + "/uploadpart/" + raw["fileId"], "authorizationToken": "token-1"})
+	case route == "/b2api/v1/b2_cancel_large_file":
+		var raw map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		delete(s.large, raw["fileId"])
+		delete(s.parts, raw["fileId"])
+		reply(w, map[string]any{"fileId": raw["fileId"]})
+	case route == "/b2api/v1/b2_finish_large_file":
+		var raw struct{ FileID string }
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		f := s.large[raw.FileID]
+		if f == nil {
+			fail(w, 400, "bad_request", "no such large file")
+			return
+		}
+		for i := 1; i <= len(s.parts[f.id]); i++ {
+			f.data = append(f.data, s.parts[f.id][i]...)
+		}
+		f.ts = time.Now().UnixMilli() + int64(s.next)
+		f.large = true
+		s.files = append(s.files, f)
+		delete(s.large, f.id)
+		delete(s.parts, f.id)
+		reply(w, s.fileJSON(f))
 	case route == "/b2api/v1/b2_list_buckets":
 		s.Calls["list_buckets"]++
 		reply(w, map[string]any{"buckets": []map[string]any{{
@@ -393,4 +453,17 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
+}
+
+// Open counts unfinished large files and their bytes.
+func (s *Server) Open() (n int, bytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.parts {
+		n++
+		for _, b := range p {
+			bytes += int64(len(b))
+		}
+	}
+	return
 }

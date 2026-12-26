@@ -39,6 +39,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -55,6 +56,13 @@ const (
 
 var magic = []byte("RCLONE\x00\x00")
 
+// reloadEvery is the shortest time between two reads for a file that
+// doesn't match.
+var reloadEvery = 3 * time.Second
+
+// flushEvery is the shortest time between two writes to the cloud.
+var flushEvery = time.Minute
+
 // shardReaders is how many manifest shards are read from Drive at once.
 var shardReaders = 16
 
@@ -62,7 +70,7 @@ var shardReaders = 16
 var (
 	// ErrTampered means the manifest in Drive isn't one this key signed,
 	// or is older than one this Mac has already seen.
-	ErrTampered = errors.New("the list of your files in Google Drive was changed outside Lockling")
+	ErrTampered = errors.New("the list of your files in cloud storage was changed outside Lockling")
 	// ErrChanged means a file in Drive isn't the one Sealdrive last wrote.
 	ErrChanged = errors.New("this file was changed in Google Drive outside Lockling, so Lockling blocked it")
 	// ErrNotFound is returned by a Store for a missing item.
@@ -129,6 +137,9 @@ type Options struct {
 	// Fresh says Drive holds no files yet, so an empty manifest is
 	// complete from the start.
 	Fresh bool
+	// Recheck is how long Verify waits before it looks a second time; 0 is
+	// not at all.
+	Recheck time.Duration
 	// Now is for tests.
 	Now func() time.Time
 }
@@ -380,8 +391,12 @@ func (m *Manifest) apply(ctx context.Context, ix *index) error {
 			if _, mine := m.pending[p]; mine {
 				continue // our newer change wins
 			}
-			if old, ok := m.entries[p]; ok && old.Gen > e.Gen {
+			old, ok := m.entries[p]
+			if ok && old.Gen > e.Gen {
 				continue
+			}
+			if !ok || old != e {
+				delete(m.problems, p) // judged by the old entry
 			}
 			m.entries[p] = e
 		}
@@ -412,6 +427,27 @@ func (m *Manifest) apply(ctx context.Context, ix *index) error {
 }
 
 // Reload reads the manifest from the store again.
+// reloadSince makes sure the manifest was read after t. Callers that come
+// together share one read.
+func (m *Manifest) reloadSince(ctx context.Context, t time.Time) error {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	m.mu.Lock()
+	last := m.reloaded
+	m.mu.Unlock()
+	if last.After(t) {
+		return nil
+	}
+	if wait := reloadEvery - m.opt.now().Sub(last); wait > 0 && wait <= reloadEvery {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	return m.reload(ctx)
+}
+
 func (m *Manifest) Reload(ctx context.Context) error {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
@@ -500,7 +536,9 @@ func (m *Manifest) journal(lines []journalLine) {
 	for _, l := range lines {
 		_ = enc.Encode(l)
 	}
-	_ = w.Flush()
+	if err := errors.Join(w.Flush(), syscall.Fsync(int(f.Fd()))); err != nil {
+		m.lastErr = err
+	}
 }
 
 func (m *Manifest) replayJournal() error {
@@ -763,23 +801,20 @@ func (m *Manifest) CheckOpen(ctx context.Context, remote string, header []byte, 
 	if !ok {
 		return m.fail(remote, "changed")
 	}
+	asked := m.opt.now()
 	if verdict := m.verdict(remote, n, size); verdict == "" {
 		return nil
 	}
-	// Another Mac may have changed it a moment ago: read the manifest
-	// again (at most every few seconds) before calling it a problem.
-	m.mu.Lock()
-	stale := m.opt.now().Sub(m.reloaded) > 3*time.Second
-	m.mu.Unlock()
-	if stale {
-		if err := m.Reload(ctx); err != nil {
-			if errors.Is(err, ErrTampered) {
-				m.setProblem(remote, "changed")
-				return err
-			}
-			// Drive can't be reached: don't let the file through unchecked.
-			return fmt.Errorf("couldn't check this file against Google Drive: %w", err)
+	// Another Mac may have changed it a moment ago: read the manifest again
+	// before calling it a problem. Not more than every few seconds, so wait
+	// for that rather than refuse the file on old knowledge.
+	if err := m.reloadSince(ctx, asked); err != nil {
+		if errors.Is(err, ErrTampered) {
+			m.setProblem(remote, "changed")
+			return err
 		}
+		// Drive can't be reached: don't let the file through unchecked.
+		return fmt.Errorf("couldn't check this file against Google Drive: %w", err)
 	}
 	if verdict := m.verdict(remote, n, size); verdict != "" {
 		return m.fail(remote, verdict)
@@ -1082,6 +1117,7 @@ func (m *Manifest) Run() {
 	go func() {
 		defer close(done)
 		backoff := time.Second
+		written := time.Time{}
 		gc := time.NewTicker(time.Hour)
 		defer gc.Stop()
 		for {
@@ -1093,12 +1129,23 @@ func (m *Manifest) Run() {
 				continue
 			case <-m.kick:
 			}
-			// Let a burst of changes collect first.
+			// Let a burst of changes collect first. A write is up to 17
+			// files, so while thousands of files upload it is done once a
+			// minute; the journal on this Mac keeps the changes until then.
+			wait := time.Second
+			every := flushEvery
+			if m.Pending() < 50 {
+				every /= 4 // a few edits: other Macs want them soon
+			}
+			if since := time.Since(written); since < every {
+				wait = max(wait, every-since)
+			}
 			select {
 			case <-stop:
 				return
-			case <-time.After(time.Second):
+			case <-time.After(wait):
 			}
+			written = time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			err := m.Flush(ctx)
 			cancel()
@@ -1227,10 +1274,43 @@ func (m *Manifest) Adopt(ctx context.Context, list Lister, open Opener) error {
 	return nil
 }
 
-// Verify compares the files in Drive with the manifest. Files that are
-// missing, have the wrong size or aren't listed are added to Problems.
+// Verify compares the cloud's file list with the manifest. What doesn't fit
+// is looked at a second time after Options.Recheck, with the manifest read
+// again: the files of another Mac arrive before its manifest does, and a
+// warning about tampering must not be about that.
 func (m *Manifest) Verify(ctx context.Context, list Lister) error {
-	seen := map[string]bool{}
+	odd, err := m.odd(ctx, list)
+	if err != nil {
+		return err
+	}
+	if len(odd) > 0 && m.opt.Recheck > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(m.opt.Recheck):
+		}
+		if err := m.Reload(ctx); err != nil {
+			return err
+		}
+		still, err := m.odd(ctx, list)
+		if err != nil {
+			return err
+		}
+		for p := range odd {
+			if still[p] == "" {
+				delete(odd, p)
+			}
+		}
+	}
+	for p, kind := range odd {
+		m.setProblem(p, kind)
+	}
+	return nil
+}
+
+// odd lists what differs between the cloud and the manifest right now.
+func (m *Manifest) odd(ctx context.Context, list Lister) (map[string]string, error) {
+	odd, seen := map[string]string{}, map[string]bool{}
 	err := list(ctx, func(remote string, size int64) error {
 		seen[remote] = true
 		m.mu.Lock()
@@ -1239,14 +1319,14 @@ func (m *Manifest) Verify(ctx context.Context, list Lister) error {
 		m.mu.Unlock()
 		switch {
 		case !ok && complete:
-			m.setProblem(remote, "unknown")
+			odd[remote] = "unknown"
 		case ok && !e.Del && e.Prev == "" && e.Size >= 0 && size >= 0 && e.Size != size:
-			m.setProblem(remote, "changed")
+			odd[remote] = "changed"
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1255,8 +1335,8 @@ func (m *Manifest) Verify(ctx context.Context, list Lister) error {
 			if _, mine := m.pending[p]; mine && e.Prev != "" || e.Size == -1 {
 				continue // an upload still on its way
 			}
-			m.problems[p] = "missing"
+			odd[p] = "missing"
 		}
 	}
-	return nil
+	return odd, nil
 }

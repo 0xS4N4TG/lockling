@@ -100,10 +100,7 @@ func names(t *testing.T, c client, p string) map[string]bool {
 func TestDeleteManyBatch(t *testing.T) {
 	e, c, slow := connectSlow(t, 5*time.Millisecond)
 	tops := fill(t, e, "dir", 26, 6)
-	st, _ := e.stackOrErr()
-	if err := st.VFS.WriteFile("keep.txt", []byte("stay"), 0o666); err != nil {
-		t.Fatal(err)
-	}
+	save(t, e, "keep.txt", []byte("stay"))
 	waitUploads(t, c)
 
 	var out struct {
@@ -173,10 +170,10 @@ func TestPurgeKeepsIntegrityListRight(t *testing.T) {
 			t.Fatalf("%s: integrity problems after purge: %+v", when, p)
 		}
 		// What is left still opens (its entry is intact).
-		if b, err := st.VFS.ReadFile("stay00/sub0/f000.txt"); err != nil || string(b) != "hello stay00/sub0/f000.txt" {
+		if b, err := load(e, "stay00/sub0/f000.txt"); err != nil || string(b) != "hello stay00/sub0/f000.txt" {
 			t.Fatalf("%s: read kept file: %q %v", when, b, err)
 		}
-		if b, err := st.VFS.ReadFile("gone01/sub0/f000.txt"); err != nil || len(b) == 0 {
+		if b, err := load(e, "gone01/sub0/f000.txt"); err != nil || len(b) == 0 {
 			t.Fatalf("%s: read sibling of a deleted folder: %v", when, err)
 		}
 		if _, err := st.VFS.Stat("gone01/sub1"); err == nil {
@@ -212,17 +209,16 @@ func TestPurgeKeepsIntegrityListRight(t *testing.T) {
 	_ = cfg
 }
 
-// While a file in the folder is still uploading the folder can't go in
-// one call (the upload would put the file back), so every file is removed
-// through the VFS, several at a time. Nothing may come back afterwards.
+// Deleting a folder with a file in it that hasn't uploaded: the upload is
+// held off, so the folder still goes in one call and nothing comes back. The
+// file itself is kept on this Mac, because no bin has it.
 func TestDeleteFolderWithUploadPending(t *testing.T) {
 	e, c, slow := connectSlow(t, 5*time.Millisecond)
 	fill(t, e, "busy", 1, 24)
 	st, _ := e.stackOrErr()
-	if err := st.VFS.WriteFile("busy00/new.txt", []byte("not uploaded yet"), 0o666); err != nil {
-		t.Fatal(err)
-	}
-	if st.PendingUploads() == 0 {
+	e.SetPaused(true)
+	save(t, e, "busy00/new.txt", []byte("not uploaded yet"))
+	if e.Status().PendingUploads != 1 {
 		t.Fatal("expected the new file to be waiting to upload")
 	}
 	start := time.Now()
@@ -231,12 +227,13 @@ func TestDeleteFolderWithUploadPending(t *testing.T) {
 	}
 	took := time.Since(start)
 	t.Logf("24 files with an upload pending: %v, %d file deletes, %d purges", took.Round(time.Millisecond), slow.removes.Load(), slow.purges.Load())
-	if slow.purges.Load() != 0 || slow.removes.Load() != 24 {
-		t.Fatalf("want 24 file deletes and no purge, got %d and %d", slow.removes.Load(), slow.purges.Load())
+	if slow.purges.Load() != 1 || slow.removes.Load() != 0 {
+		t.Fatalf("want one purge and no file deletes, got %d and %d", slow.purges.Load(), slow.removes.Load())
 	}
-	if seq := 24 * slow.delay; took > seq*3/4 {
-		t.Fatalf("deletes didn't run side by side: %v (one after another is %v)", took, seq)
+	if s := e.Status(); s.PendingUploads != 0 || s.KeptDeleted != 1 {
+		t.Fatalf("%d waiting and %d kept, want 0 and 1", s.PendingUploads, s.KeptDeleted)
 	}
+	e.SetPaused(false)
 	waitUploads(t, c)
 	time.Sleep(300 * time.Millisecond)
 	st.VFS.FlushDirCache()
@@ -296,14 +293,10 @@ func TestDeleteSpeed(t *testing.T) {
 	fastCalls := slow.purges.Swap(0) + slow.removes.Swap(0)
 
 	tops = fill(t, e, "mid", folders, files)
-	if err := st.VFS.WriteFile("uploading.bin", bytes.Repeat([]byte("x"), 1000), 0o666); err != nil {
-		t.Fatal(err)
-	}
+	save(t, e, "uploading.bin", bytes.Repeat([]byte("x"), 1000))
 	// Make every folder count as busy: put the pending file inside each.
 	for _, p := range tops {
-		if err := st.VFS.WriteFile(p+"/pending.txt", []byte("x"), 0o666); err != nil {
-			t.Fatal(err)
-		}
+		save(t, e, p+"/pending.txt", []byte("x"))
 	}
 	start = time.Now()
 	if failed, err := e.DeleteMany(context.Background(), tops); err != nil || len(failed) != 0 {

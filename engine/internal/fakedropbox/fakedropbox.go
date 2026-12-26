@@ -13,9 +13,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -290,6 +292,7 @@ func (s *Server) meta(n *node) map[string]any {
 	m[".tag"] = "file"
 	m["client_modified"] = n.mod.UTC().Format("2006-01-02T15:04:05Z")
 	m["server_modified"] = n.mod.UTC().Format("2006-01-02T15:04:05Z")
+	m["content_hash"] = contentHash(n.data)
 	m["rev"], m["size"], m["is_downloadable"] = n.rev, len(n.data), true
 	return m
 }
@@ -593,4 +596,16 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	tok := "access-" + strconv.Itoa(s.Refreshes)
 	s.valid[tok] = true
 	reply(w, map[string]any{"access_token": tok, "token_type": "bearer", "expires_in": 14400})
+}
+
+func contentHash(b []byte) string {
+	var all []byte
+	for len(b) > 0 {
+		k := min(len(b), 4<<20)
+		x := sha256.Sum256(b[:k])
+		all = append(all, x[:]...)
+		b = b[k:]
+	}
+	x := sha256.Sum256(all)
+	return hex.EncodeToString(x[:])
 }

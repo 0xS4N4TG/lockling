@@ -49,6 +49,7 @@ func (e *Engine) startFP(vf *vault.File, st *storage.Stack) error {
 	host = strings.TrimSuffix(strings.TrimSuffix(host, ".local"), ".lan")
 	opt := fp.Options{HostName: host, Room: e.room}
 	e.mu.Lock()
+	up := e.up
 	supportsTrash := e.backend != nil && e.backend.Provider().Capabilities().RecentlyDeleted && !e.cfg.isLocal()
 	e.mu.Unlock()
 	if supportsTrash {
@@ -57,7 +58,19 @@ func (e *Engine) startFP(vf *vault.File, st *storage.Stack) error {
 		// is deleted into.
 		opt.SyncBinAfterTrash = st.Trash != nil
 	}
+	if up != nil {
+		opt.Queue, opt.Hold, opt.HasSame, opt.HandoffDir = up.q, up.hold, st.HasSame, e.cfg.HandoffDir
+		opt.NameFits = st.NameFits
+		opt.Plain, opt.Exposed, opt.Stayed = st.Plain, e.exposed, e.stayed
+		opt.ReadOnly = inBackup
+		opt.KeepOld = st.Trash != nil && e.backendIs(storage.Cloudflare, storage.Backblaze)
+		opt.Fixed = func(p string) bool { return p == storage.PlainFolder && st.Plain(p) }
+	}
 	t.SetOptions(opt)
+	if up != nil {
+		up.setTree(t)
+		up.reconcile(t)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.mu.Lock()
 	e.fpStore, e.fpTree, e.fpCancel = s, t, cancel
@@ -80,11 +93,14 @@ func (c Config) isLocal() bool { return c.LocalDir != "" }
 // stopFP stops following changes and closes the item store.
 func (e *Engine) stopFP() {
 	e.mu.Lock()
-	s, cancel := e.fpStore, e.fpCancel
+	s, cancel, up := e.fpStore, e.fpCancel, e.up
 	e.fpStore, e.fpTree, e.fpCancel = nil, nil, nil
 	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if up != nil {
+		up.setTree(nil)
 	}
 	if s != nil {
 		_ = s.Close()
@@ -165,7 +181,7 @@ func (e *Engine) fpSyncBin() {
 // Drive's own refusal still stops the upload.
 func (e *Engine) room(n int64) error {
 	e.mu.Lock()
-	a, b, stack := e.account, e.backend, e.stack
+	a, b, stack, up := e.account, e.backend, e.stack, e.up
 	e.mu.Unlock()
 	if b != nil && b.R2 != nil && stack != nil &&
 		(n > r2.MaxObjectSize || stack.Cipher.EncryptedSize(n) > r2.MaxObjectSize) {
@@ -173,6 +189,10 @@ func (e *Engine) room(n int64) error {
 	}
 	if a == nil || a.LimitBytes <= 0 {
 		return nil
+	}
+	if up != nil {
+		_, coming := up.q.Totals()
+		n += coming
 	}
 	if a.UsageBytes+n > a.LimitBytes {
 		return fp.ErrNoRoom
@@ -205,16 +225,22 @@ func (b engineBin) OpenBin(ctx context.Context, id string) (io.ReadCloser, error
 	if err != nil {
 		return nil, err
 	}
-	if st.Trash != nil {
-		rc, err := st.Trash.Open(ctx, id)
-		if err != nil {
-			return nil, err
+	if strings.HasPrefix(id, queuedBin) {
+		if q := b.e.queue(); q != nil {
+			for _, f := range q.Bin() {
+				if queuedBin+f.ID == id {
+					return os.Open(q.File(f))
+				}
+			}
 		}
-		return st.Cipher.DecryptData(rc)
+		return nil, os.ErrNotExist
+	}
+	if st.Trash != nil {
+		return st.Trash.OpenPlain(ctx, id)
 	}
 	rc, err := ops.Download(ctx, id)
-	if err != nil {
-		return nil, err
+	if err != nil || b.e.plainInTrash(id) {
+		return rc, err
 	}
 	return st.Cipher.DecryptData(rc)
 }

@@ -1,3 +1,4 @@
+import IOKit.ps
 import AppKit
 import Combine
 import ServiceManagement
@@ -115,6 +116,9 @@ final class AppModel: ObservableObject {
     @Published var status = EngineStatus.empty
     @Published var itemCount: Int?
     @Published var uploadRate: Double = 0
+    @Published var uploadHistory = UploadHistory()
+    /// The recovery key being made, shown until it is in use.
+    @Published var newKey: NewRecoveryKey?
     @Published var working = false
     @Published var message: String?
     /// The engine's error kind for `message`, such as "tampered".
@@ -168,6 +172,14 @@ final class AppModel: ObservableObject {
             // that hasn't uploaded may exist only here. Not inside `support`
             // either, which the Finder extension may read.
             let staging = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sealdrive Staging")
+            // Files that wait to upload. Backups include it: they can exist
+            // nowhere else.
+            let queueDir = Self.uploadQueue
+            // The Finder extension's clones on their way there. What a crash
+            // left behind was never answered, so macOS sends it again.
+            let handoff = queueDir.deletingLastPathComponent().appendingPathComponent("Sealdrive Handoff")
+            try? fm.removeItem(at: handoff)
+            try? fm.createDirectory(at: handoff, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             // Where versions up to 0.1.7 kept it; the engine moves what is there.
             let oldStaging = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Sealdrive")
             try? fm.createDirectory(at: support, withIntermediateDirectories: true)
@@ -181,6 +193,7 @@ final class AppModel: ObservableObject {
                                    cloudflareClientId: AppConfig.cloudflareClientID, cloudflareScopes: AppConfig.cloudflareScopes,
                                    dropboxAppKey: AppConfig.dropboxAppKey,
                                    supportDir: support.path, cacheDir: staging.path, oldCacheDir: oldStaging.path,
+                                   queueDir: queueDir.path, handoffDir: handoff.path,
                                    apiToken: engine.apiToken, topFolder: "Sealdrive")
             do {
                 try await engine.start(config: cfg)
@@ -381,6 +394,16 @@ final class AppModel: ObservableObject {
         phase = .signedOut
     }
 
+    static var uploadQueue: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Sealdrive Upload Queue")
+    }
+
+    func showUploadQueue() {
+        try? FileManager.default.createDirectory(at: Self.uploadQueue, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        NSWorkspace.shared.activateFileViewerSelecting([Self.uploadQueue])
+    }
+
     func signOut() async {
         // Files still uploading only exist in the local cache, which sign-out
         // deletes. Wait for them first.
@@ -394,7 +417,10 @@ final class AppModel: ObservableObject {
             message = e.message
             return
         } catch {
-            // Signed out on this Mac anyway; the engine may already be stopped.
+            // Going on would remove the Finder location without knowing
+            // whether every file in it has uploaded.
+            message = "Lockling couldn't sign out, so nothing was changed. \((error as? EngineError)?.message ?? error.localizedDescription)"
+            return
         }
         Keychain.delete(storageProvider.keychainItem)
         if let id = status.vaultId { Keychain.delete(Keychain.masterKey(id)) }
@@ -463,10 +489,39 @@ final class AppModel: ObservableObject {
         let _: Empty = try await engine.post("/vault/password", ["masterKey": mk, "newPassword": newPassword])
     }
 
-    func newRecoveryKey() async throws -> String {
-        let mk = try currentMasterKey()
-        let r: [String: String] = try await engine.post("/vault/recovery-key", ["masterKey": mk])
-        return r["recoveryKey"] ?? ""
+    /// Shows a new recovery key. Nothing changes until useNewRecoveryKey.
+    func startNewRecoveryKey() async {
+        newKey = NewRecoveryKey()
+        do {
+            let r: [String: String] = try await engine.post("/vault/recovery-key/new")
+            guard let key = r["recoveryKey"], !key.isEmpty else { throw EngineError(message: "Lockling couldn't make a new key. Your old one still works.", kind: "error", status: 0) }
+            newKey?.key = key
+        } catch {
+            newKey?.error = (error as? EngineError)?.message ?? error.localizedDescription
+        }
+    }
+
+    /// Makes the key on screen the one that works. The window stays open
+    /// meanwhile: reading the keychain can bring up macOS's password prompt.
+    func useNewRecoveryKey() async {
+        guard let key = newKey?.key, newKey?.busy != true, let id = status.vaultId else { return }
+        newKey?.busy = true
+        newKey?.error = nil
+        defer { newKey?.busy = false }
+        // Not on the main thread: the prompt would freeze the app.
+        let mk = await Task.detached { Keychain.get(Keychain.masterKey(id)) }.value
+        guard let mk else {
+            newKey?.error = "macOS didn't let Lockling read its key, so nothing changed and your old recovery key still works. Press Use This Key to try again."
+            return
+        }
+        do {
+            let r: [String: String] = try await engine.post("/vault/recovery-key", ["masterKey": mk, "recoveryKey": key])
+            if let w = r["warning"], !w.isEmpty { newKey?.warning = w }
+            newKey?.inUse = true
+        } catch {
+            let why = (error as? EngineError)?.message ?? error.localizedDescription
+            newKey?.error = "The new key isn't in use yet. Keep your old one and try again. (\(why))"
+        }
     }
 
     // MARK: Drive
@@ -538,6 +593,17 @@ final class AppModel: ObservableObject {
             self.rootItems = []
             // Finder shows the drive as unavailable until it connects again.
             self.finder.signal()
+        }
+    }
+
+    /// Shows or hides the folder for files that aren't encrypted. Returns
+    /// what went wrong.
+    func setUnencrypted(_ on: Bool) async -> String? {
+        do {
+            status = try await engine.post("/unencrypted", ["on": on])
+            return nil
+        } catch {
+            return (error as? EngineError)?.message ?? error.localizedDescription
         }
     }
 
@@ -817,25 +883,77 @@ final class AppModel: ObservableObject {
             }
         }
         updateRate(s)
+        updateHistory(s)
+        if let n = s.exposed, let name = s.exposedName, n > (status.exposed ?? 0) {
+            message = "“\(name)” moved to “Not Encrypted”, so it is now stored without encryption. A copy of what was there before stays in Recently Deleted."
+        }
         status = s
+        stayAwake(s.isUploading && !s.paused && s.connected)
         finder.engineConnected(s.connected)
         finder.engineAnchor(s.fpAnchor)
         await refreshItems(force: false)
         await finder.measure()
+        if s.connected { finder.retryFailed() }
+        await resendLostFiles()
         await finder.repairRefusedReads { ids in
             let _: Empty = try await self.engine.post("/fp/renew", ["ids": ids])
         }
     }
 
+    /// Files that never reached the cloud and that the upload queue lost (its
+    /// folder was emptied, say): Finder still has them, so they are sent
+    /// again from there.
+    private func resendLostFiles() async {
+        struct Lost: Decodable { var id: String; var size: Int64; var contentVersion: String }
+        struct Page: Decodable { var items: [Lost]? }
+        guard status.connected, finder.state == .on, Date().timeIntervalSince(lastLostCheck) > 60 else { return }
+        lastLostCheck = Date()
+        guard let page: Page = try? await engine.get("/fp/unsent") else { return }
+        for lost in page.items ?? [] {
+            guard let url = await finder.url(forItemID: lost.id),
+                  let v = try? url.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey]),
+                  Int64(v.fileSize ?? -1) == lost.size, lost.size == 0 || (v.totalFileAllocatedSize ?? 0) > 0 else { continue }
+            try? await engine.upload(url, itemID: lost.id, base: lost.contentVersion)
+        }
+    }
+    private var lastLostCheck = Date.distantPast
+
+    /// Keeps a plugged-in Mac from falling asleep by itself while files
+    /// upload. Closing the lid still sleeps; the uploads go on afterwards.
+    private func stayAwake(_ uploading: Bool) {
+        let want = uploading && IOPSCopyExternalPowerAdapterDetails() != nil
+        if want, awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Uploading files")
+        } else if !want, let a = awake {
+            ProcessInfo.processInfo.endActivity(a)
+            awake = nil
+        }
+    }
+    private var awake: NSObjectProtocol?
+
+    /// Adds what happened since the last look to the upload graph.
+    private func updateHistory(_ s: EngineStatus) {
+        let was = status
+        guard was.connected, s.connected else { return }
+        var bytes: Int64 = 0
+        if s.pendingUploads == 0, was.pendingUploads > 0 {
+            bytes = (was.waitingBytes ?? 0) - (was.uploadSent ?? 0) // the rest of it
+        } else if s.pendingUploads > 0, was.pendingUploads > 0 {
+            bytes = s.uploadDone + (s.uploadSent ?? 0) - was.uploadDone - (was.uploadSent ?? 0)
+        }
+        // Files added meanwhile hide some that finished; never the reverse.
+        uploadHistory.add(bytes: bytes, files: was.pendingUploads - s.pendingUploads, at: Date())
+    }
+
     private func updateRate(_ s: EngineStatus) {
         let now = Date()
-        defer { lastSample = (now, s.uploadDone) }
+        defer { lastSample = (now, s.uploadDone + (s.uploadSent ?? 0)) }
         guard s.isUploading, !s.paused, let last = lastSample else {
             if !s.isUploading { uploadRate = 0 }
             return
         }
         let dt = now.timeIntervalSince(last.time)
-        let db = Double(s.uploadDone - last.done)
+        let db = Double(s.uploadDone + (s.uploadSent ?? 0) - last.done)
         guard dt > 0.2, db >= 0 else { return }
         let r = db / dt
         uploadRate = uploadRate == 0 ? r : uploadRate * 0.7 + r * 0.3
@@ -865,7 +983,7 @@ final class AppModel: ObservableObject {
         let n = max(status.uploadList.count, status.pendingUploads)
         let files = n == 1 ? "1 file" : "\(n) files"
         if status.paused { return "Paused · \(files) waiting" }
-        let left = status.uploadBytes - status.uploadDone
+        let left = status.uploadBytes - status.uploadDone - (status.uploadSent ?? 0)
         if uploadRate > 1, left > 0 {
             return "Uploading \(files) · \(Fmt.duration(Double(left) / uploadRate)) left"
         }

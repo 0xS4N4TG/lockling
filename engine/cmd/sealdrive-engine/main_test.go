@@ -132,10 +132,12 @@ func (p *proc) addWaiting(body string) string {
 	return made.Item.ID
 }
 
-// arrives waits for the upload and checks the file, its ID and the warning
+// arrives resumes uploads, which stay paused after a restart, waits for the
+// file, and checks the file, its ID and the warning
 // about files changed outside Lockling.
 func (p *proc) arrives(id, body string) {
 	p.t.Helper()
+	p.do("POST", "/uploads/resume", "", nil)
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		var s struct {
@@ -230,6 +232,7 @@ func TestWaitingFilesMoveOutOfCaches(t *testing.T) {
 	id := a.addWaiting("only copy")
 	_ = a.cmd.Process.Kill()
 	a.gone(10 * time.Second)
+	leaveAsOldVersion(t, dir, "only copy")
 
 	b := start(t, dir, "staging")
 	b.ready(30 * time.Second)
@@ -238,4 +241,28 @@ func TestWaitingFilesMoveOutOfCaches(t *testing.T) {
 		t.Errorf("still in the old place: %v", left)
 	}
 	b.arrives(id, "only copy")
+}
+
+// leaveAsOldVersion turns the upload queue of an engine that ran in
+// "old-cache" into what versions up to 0.1.7 left: the file in rclone's
+// cache, with a note that it still has to upload.
+func leaveAsOldVersion(t *testing.T, dir, body string) {
+	t.Helper()
+	vaults, _ := filepath.Glob(filepath.Join(dir, "old-cache Queue", "*"))
+	if len(vaults) != 1 {
+		t.Fatalf("queues: %v", vaults)
+	}
+	if err := os.RemoveAll(vaults[0]); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(dir, "old-cache", filepath.Base(vaults[0]))
+	for sub, text := range map[string]string{"vfs": body, "vfsMeta": fmt.Sprintf(`{"Size":%d,"Dirty":true}`, len(body))} {
+		f := filepath.Join(cache, sub, "sealdrive", "photo.jpg")
+		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path"
@@ -24,6 +23,7 @@ import (
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/fp"
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/gate"
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/integrity"
+	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/queue"
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/storage"
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/vault"
 	"github.com/rclone/rclone/fs"
@@ -46,8 +46,14 @@ type Config struct {
 	// OldCacheDir is where versions up to 0.1.7 kept it. What is in it moves
 	// to CacheDir on connect.
 	OldCacheDir string `json:"oldCacheDir"` // ~/Library/Caches/Sealdrive
-	APIToken    string `json:"apiToken"`    // bearer token for the control API
-	TopFolder   string `json:"topFolder"`   // folder in My Drive, default "Sealdrive"
+	// QueueDir holds the files that wait to upload (see package queue). ""
+	// puts it next to CacheDir.
+	QueueDir string `json:"queueDir"`
+	// HandoffDir is where the Finder extension leaves files to save, as
+	// clones, which cost no disk space. "" for none.
+	HandoffDir string `json:"handoffDir"`
+	APIToken   string `json:"apiToken"`  // bearer token for the control API
+	TopFolder  string `json:"topFolder"` // folder in My Drive, default "Sealdrive"
 
 	// Development only: keep "the cloud" in a local folder. Never set by
 	// the app.
@@ -70,6 +76,10 @@ type Engine struct {
 	// both open the drive, and the second times out on the item store's
 	// file lock.
 	driveMu sync.Mutex
+	up      *uploader // the connected drive's uploads (under mu)
+	// peeked is what waits in the queue of a drive that isn't connected
+	// (under mu); nil until it was counted.
+	peeked *peek
 	// hurry is closed when the drive must close without waiting for uploads.
 	hurry     chan struct{}
 	hurryOnce sync.Once
@@ -89,6 +99,14 @@ type Engine struct {
 	// trashIDs are the IDs the last Recently Deleted listing showed;
 	// restore and delete-forever only accept those.
 	trashIDs map[string]bool
+	// plainTrash are those that aren't encrypted.
+	plainTrash map[string]bool
+	trashDirs  map[string]bool   // folders among them
+	trashFrom  map[string]string // where they were, if the bin knows
+	// What moved to the folder that isn't encrypted: how many times, and the last.
+	exposedN    int
+	exposedName string
+	backups     *backups
 	// restoredTo is where Recently Deleted items went when restored, by
 	// ID (stores that keep their own bin), for Finder's Put Back.
 	restoredTo map[string]string
@@ -198,13 +216,22 @@ var (
 		"Nothing was changed. If you have the key on another Mac or a recovery key, keep it safe")
 	// ErrUploadsPending means signing out now would lose files not yet
 	// uploaded.
-	ErrUploadsPending = errors.New("some files are still uploading; wait for them to finish, then sign out")
+	ErrUploadsPending = errors.New("some files aren't confirmed in your cloud storage yet; let the uploads finish, then sign out")
 )
 
 func (e *Engine) newBackend(token string) *storage.Backend {
 	b := &storage.Backend{
 		ClientID: e.cfg.ClientID, ClientSecret: e.cfg.ClientSecret,
 		TokenJSON: token, TopFolder: e.cfg.TopFolder, LocalDir: e.cfg.LocalDir,
+	}
+	b.TrashFolder = func(ctx context.Context, id string) error {
+		e.mu.Lock()
+		ops := e.ops
+		e.mu.Unlock()
+		if d, ok := ops.(*cloud.Drive); ok {
+			return d.TrashFolder(ctx, id)
+		}
+		return errors.New("not signed in to Google")
 	}
 	b.OnToken = func(t string) {
 		e.mu.Lock()
@@ -313,14 +340,16 @@ func (e *Engine) SignOut() error {
 	e.mu.Lock()
 	st, vf := e.stack, e.vf
 	e.mu.Unlock()
-	if st != nil && st.PendingUploads() > 0 {
-		return ErrUploadsPending
-	}
 	if vf != nil {
-		// An earlier run may have left files to upload.
+		if n, err := e.inQueue(vf.VaultID); err != nil {
+			return err
+		} else if n > 0 {
+			return ErrUploadsPending
+		}
+		// An older version may have left files to upload.
 		for _, dir := range e.cacheDirs(vf.VaultID) {
 			if st != nil && dir == filepath.Join(e.cfg.CacheDir, vf.VaultID) {
-				continue // in use, and just asked
+				continue // in use, and only for reading
 			}
 			if n, err := storage.WaitingInCache(dir); err != nil {
 				return err
@@ -352,30 +381,42 @@ func (e *Engine) SignOut() error {
 // ErrStillConnected means a step needs the drive ejected first.
 var ErrStillConnected = errors.New("disconnect Lockling first")
 
-// ClearCache deletes the decrypted copies kept on this Mac. The drive must
-// be ejected, so nothing is open. Files still waiting to upload stay: this
-// is their only copy. Offline folders stay marked and download again after
-// the next connect.
-func (e *Engine) ClearCache(ctx context.Context) error {
-	if _, err := e.stackOrErr(); err == nil {
-		return badRequest{ErrStillConnected}
-	}
-	vf, err := e.mustVault(ctx)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, dir := range e.cacheDirs(vf.VaultID) {
-		waiting, err := storage.ClearUploaded(dir)
-		if err == nil && waiting == 0 {
-			err = os.RemoveAll(dir)
+// inQueue counts the files the cloud isn't proven to have, giving finished
+// folders a moment for their last check.
+func (e *Engine) inQueue(vaultID string) (int, error) {
+	e.mu.Lock()
+	u := e.up
+	e.mu.Unlock()
+	if u != nil {
+		if len(u.q.Waiting()) == 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			u.flush(ctx)
 		}
-		errs = append(errs, err)
+		n := u.q.Count()
+		if t := u.getTree(); t != nil {
+			// Files only Finder has left: signing out would delete them.
+			only, err := t.Unsent()
+			if err != nil {
+				return 0, err
+			}
+			n += len(only)
+		}
+		return n, nil
 	}
-	return errors.Join(errs...)
+	if _, err := os.Stat(e.queueDir(vaultID)); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	q, err := queue.Open(e.queueDir(vaultID))
+	if err != nil {
+		return 0, err
+	}
+	return q.Count(), nil
 }
 
 // removeLocalCopies deletes the decrypted cache and pin list for a vault.
+// The upload queue isn't touched: by now it holds only files deleted before
+// they uploaded, which it keeps for a week.
 func (e *Engine) removeLocalCopies(vaultID string) error {
 	if vaultID == "" || strings.ContainsAny(vaultID, "/\\") || vaultID == "." || vaultID == ".." {
 		return nil
@@ -384,7 +425,7 @@ func (e *Engine) removeLocalCopies(vaultID string) error {
 	for _, dir := range e.cacheDirs(vaultID) {
 		errs = append(errs, os.RemoveAll(dir))
 	}
-	for _, f := range []string{e.legacyPinsFile(vaultID), e.itemsFile(vaultID)} {
+	for _, f := range []string{e.legacyPinsFile(vaultID), e.itemsFile(vaultID), e.pausedFile(), e.plainFile(vaultID), e.backupFile(vaultID)} {
 		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
@@ -677,10 +718,11 @@ func (e *Engine) ChangePassword(ctx context.Context, masterKey, newPassword stri
 	return e.saveVault(ctx, &nv, false)
 }
 
-// NewRecoveryKey replaces the recovery key. The old one stops working: the
-// earlier copies of vault.json that Drive keeps are deleted too. The master
-// key itself stays the same.
-func (e *Engine) NewRecoveryKey(ctx context.Context, masterKey string) (string, error) {
+// UseRecoveryKey makes a new recovery key the one that counts. Until this
+// returns without an error the old one still works, so the person must have
+// seen and saved the new one before. warning is for a key that is in use all
+// the same.
+func (e *Engine) UseRecoveryKey(ctx context.Context, masterKey, recovery string) (warning string, err error) {
 	vf, err := e.mustVault(ctx)
 	if err != nil {
 		return "", err
@@ -689,15 +731,41 @@ func (e *Engine) NewRecoveryKey(ctx context.Context, masterKey string) (string, 
 	if err != nil {
 		return "", err
 	}
-	rec := vault.NewRecoveryKey()
+	rec, err := vault.ParseRecoveryKey(recovery)
+	if err != nil {
+		return "", err
+	}
 	nv := *vf
 	if err := nv.Reseal(m, rec); err != nil {
 		return "", err
 	}
-	if err := e.saveVault(ctx, &nv, false); err != nil {
-		return "", err
+	serr := e.saveVault(ctx, &nv, false)
+	if serr == nil {
+		return "", nil
 	}
-	return rec.String(), nil
+	// It may be saved all the same: the answer got lost, or only the older
+	// copies couldn't be removed. Look, rather than leave it open which key
+	// works.
+	b, _, _, err := e.session()
+	if err != nil {
+		return "", serr
+	}
+	base, err := b.AppData(ctx)
+	if err != nil {
+		return "", serr
+	}
+	now, err := storage.ReadVault(ctx, base)
+	if err != nil || now == nil {
+		return "", fmt.Errorf("couldn't check which recovery key is in use, so keep both and try again: %w", serr)
+	}
+	if _, err := now.Recover(rec); err != nil {
+		return "", serr
+	}
+	e.mu.Lock()
+	e.vf = now
+	e.mu.Unlock()
+	log.Printf("the new recovery key is in use, but: %v", serr)
+	return "The new key works. An older copy of the key file couldn't be removed, so the old recovery key may still open it for a while.", nil
 }
 
 // ---- connect / eject ----------------------------------------------------
@@ -766,20 +834,32 @@ func (e *Engine) Connect(ctx context.Context, o ConnectOptions) error {
 		return fail(err)
 	}
 	cacheDir := filepath.Join(e.cfg.CacheDir, vf.VaultID)
-	if e.cfg.OldCacheDir != "" {
-		// Stop if this fails: with files left behind, Finder would be told
-		// they are gone and drop its own copies.
-		if err := storage.MoveCache(filepath.Join(e.cfg.OldCacheDir, vf.VaultID), cacheDir); err != nil {
-			man.Close(0)
-			return fail(fmt.Errorf("couldn't move the files waiting to upload; nothing was deleted: %w", err))
+	// Stop if the queue can't be opened, or files an older version left
+	// can't be taken into it.
+	q, err := queue.Open(e.queueDir(vf.VaultID))
+	for _, dir := range e.cacheDirs(vf.VaultID) {
+		if err == nil {
+			err = storage.Adopt(dir, q)
+		}
+		if err == nil {
+			// What is left was only for reading.
+			if _, cerr := storage.ClearUploaded(dir); cerr != nil {
+				log.Printf("clear the old cache: %v", cerr)
+			}
+			_ = os.Remove(dir) // if empty
 		}
 	}
+	if err != nil {
+		man.Close(0)
+		return fail(fmt.Errorf("couldn't open the files waiting to upload; nothing was deleted: %w", err))
+	}
+	go e.sweepQueues(vf.VaultID)
 	t0 = time.Now()
 	var tracker gate.Tracker = man
 	if e.trackerWrap != nil {
 		tracker = e.trackerWrap(man)
 	}
-	st, err := storage.Open(context.Background(), b, m, e.ctl, storage.Options{CacheDir: cacheDir, CacheMaxSize: size, CacheMaxAge: stagingMaxAge, Tracker: tracker})
+	st, err := storage.Open(context.Background(), b, m, e.ctl, storage.Options{CacheDir: cacheDir, CacheMaxSize: size, CacheMaxAge: stagingMaxAge, Tracker: tracker, Plain: e.plainAllowed(vf.VaultID)})
 	step("open drive", t0)
 	if err != nil {
 		return fail(err)
@@ -794,12 +874,17 @@ func (e *Engine) Connect(ctx context.Context, o ConnectOptions) error {
 	// the /fp API (PRD 5); there is no mount.
 	e.mu.Lock()
 	e.stack, e.lastErr = st, ""
+	if _, err := os.Stat(e.pausedFile()); err == nil {
+		e.ctl.SetPaused(true)
+	}
+	up := newUploader(q, st, e.ctl.Paused, man.Flush)
+	e.up, e.peeked = up, nil
 	e.man, e.checkState, e.checkErr = man, "checking", ""
 	e.mu.Unlock()
 	if st.Trash != nil {
 		st.Trash.SetBusy(func(p string) (bool, bool) {
-			n, err := st.VFS.Stat(p)
-			return err == nil, err == nil && n.IsDir()
+			n, err := e.drive(st).Stat(p)
+			return err == nil, err == nil && n.Dir
 		})
 	}
 	man.Run()
@@ -807,6 +892,8 @@ func (e *Engine) Connect(ctx context.Context, o ConnectOptions) error {
 	if err := e.startFP(vf, st); err != nil {
 		e.setErr(errors.New("couldn't open the Finder item list: " + err.Error()))
 	}
+	up.run()
+	e.startBackups(vf.VaultID)
 	return nil
 }
 
@@ -825,6 +912,10 @@ func (e *Engine) writerID() string {
 	_ = os.WriteFile(p, []byte(id+"\n"), 0o600)
 	return id
 }
+
+// recheckAfter is longer than another Mac's signed list may lag behind its
+// uploads.
+var recheckAfter = 90 * time.Second
 
 func (e *Engine) manifestOptions(ctx context.Context, b *storage.Backend, m vault.MasterKey, vf *vault.File) (integrity.Options, error) {
 	// Opening the app folder and looking for data are separate Drive
@@ -857,6 +948,7 @@ func (e *Engine) manifestOptions(ctx context.Context, b *storage.Backend, m vaul
 		StateDir: e.cfg.SupportDir,
 		Writer:   e.writerID(),
 		Fresh:    c.fresh,
+		Recheck:  recheckAfter,
 	}, nil
 }
 
@@ -943,30 +1035,30 @@ func (e *Engine) eject(wait time.Duration) (int, error) {
 	defer e.driveMu.Unlock()
 	e.cancelShareJobs() // they read through the drive that is going away
 	e.forgetShareFolder()
+	e.stopBackups()
+	e.mu.Lock()
+	up := e.up
+	e.mu.Unlock()
+	if up != nil {
+		// Finder can keep saving meanwhile; that goes in the queue too.
+		ctx, done := e.closing(wait)
+		up.flush(ctx)
+		done()
+		up.stop()
+	}
+	e.ctl.SetPaused(false)
 	e.stopFP()
 	e.mu.Lock()
 	st := e.stack
-	e.stack = nil
+	e.stack, e.up = nil, nil
 	e.mu.Unlock()
 	var err error
 	left := 0
 	if st != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), wait)
-		defer cancel()
-		select {
-		case <-e.hurry:
-			cancel()
-		default:
-			e.ctl.SetPaused(false)
-			go func() {
-				select {
-				case <-e.hurry:
-					cancel()
-				case <-ctx.Done():
-				}
-			}()
-		}
-		left = st.CloseContext(ctx)
+		st.Close(0) // only reads go through it
+	}
+	if up != nil {
+		left = up.q.Count()
 	}
 	e.mu.Lock()
 	man := e.man
@@ -1025,13 +1117,29 @@ type Status struct {
 	PendingUploads int            `json:"pendingUploads"`
 	UploadBytes    int64          `json:"uploadBytes"`
 	UploadDone     int64          `json:"uploadDone"`
-	OnMacBytes     int64          `json:"onMacBytes"`
-	TokenGen       int            `json:"tokenGen"`
-	LastError      string         `json:"lastError,omitempty"`
-	Integrity      *IntegrityView `json:"integrity,omitempty"`
+	// UploadSent is on its way: sent, but not confirmed by the cloud.
+	UploadSent int64 `json:"uploadSent"`
+	// WaitingBytes is the size of the files that haven't uploaded.
+	WaitingBytes int64 `json:"waitingBytes"`
+	// InQueue also counts files that uploaded and wait for the rest of
+	// their folder.
+	InQueue int `json:"inQueue"`
+	// Files deleted or saved over before they uploaded, kept for a week.
+	KeptDeleted      int            `json:"keptDeleted"`
+	KeptDeletedBytes int64          `json:"keptDeletedBytes"`
+	OnMacBytes       int64          `json:"onMacBytes"`
+	TokenGen         int            `json:"tokenGen"`
+	LastError        string         `json:"lastError,omitempty"`
+	Integrity        *IntegrityView `json:"integrity,omitempty"`
 	// FPAnchor changes whenever Finder has something new to show; the app
 	// then signals the File Provider enumerator.
 	FPAnchor string `json:"fpAnchor,omitempty"`
+	// Unencrypted: the folder for files that aren't encrypted is on.
+	// Exposed counts what moved there from the private part, and
+	// ExposedName is the last of it.
+	Unencrypted bool   `json:"unencrypted"`
+	Exposed     int    `json:"exposed"`
+	ExposedName string `json:"exposedName,omitempty"`
 }
 
 // Status returns the current state.
@@ -1041,7 +1149,15 @@ func (e *Engine) Status() Status {
 	if e.vf != nil {
 		s.HasVault, s.VaultID = true, e.vf.VaultID
 	}
-	st, man := e.stack, e.man
+	s.Exposed, s.ExposedName = e.exposedN, e.exposedName
+	st, man, up := e.stack, e.man, e.up
+	if up == nil && e.vf != nil {
+		if e.peeked == nil {
+			e.peeked = &peek{}
+			go e.peekQueue(e.vf.VaultID, e.peeked)
+		}
+		s.PendingUploads, s.WaitingBytes = e.peeked.files, e.peeked.bytes
+	}
 	checking, checkErr := e.checkState == "checking", e.checkErr
 	if e.fpStore != nil {
 		s.FPAnchor = e.fpStore.Anchor()
@@ -1061,23 +1177,103 @@ func (e *Engine) Status() Status {
 	s.Paused = snap.Paused
 	if st != nil {
 		s.Connected = true
-		s.PendingUploads = st.PendingUploads()
+		s.Unencrypted = st.Plain(storage.PlainFolder)
 		s.OnMacBytes = dirAllocated(st.CacheRoot())
 		for _, u := range snap.Uploads {
-			size := u.Size
-			if d, err := st.Cipher.DecryptedSize(size); err == nil {
-				size = d
-			}
+			size := st.FileSize(u.Remote, u.Size)
 			s.Uploads = append(s.Uploads, UploadView{Name: st.DecryptPath(u.Remote), Size: size, Done: min(u.Done, size), Since: u.Started.Format(time.RFC3339)})
 			s.UploadBytes += size
 			s.UploadDone += min(u.Done, size)
+		}
+		if up != nil {
+			s.countQueue(up)
 		}
 	}
 	return s
 }
 
-// SetPaused pauses or resumes uploads.
-func (e *Engine) SetPaused(p bool) { e.ctl.SetPaused(p) }
+// peek is the size of a queue that isn't open.
+type peek struct {
+	files int
+	bytes int64
+}
+
+func (e *Engine) peekQueue(vaultID string, into *peek) {
+	files, bytes := queue.Peek(e.queueDir(vaultID))
+	e.mu.Lock()
+	into.files, into.bytes = files, bytes
+	e.mu.Unlock()
+}
+
+// countQueue makes the numbers say what has reached the cloud. A file counts
+// once the cloud confirmed it, not when it was added in Finder, and the
+// progress covers everything waiting, not just the few files uploading at
+// the moment.
+func (s *Status) countQueue(up *uploader) {
+	s.KeptDeleted, s.KeptDeletedBytes = up.q.Deleted()
+	s.InQueue = up.q.Count()
+	if s.LastError == "" {
+		s.LastError = up.problem()
+	}
+	s.PendingUploads, s.WaitingBytes = up.q.Totals()
+	s.UploadSent = min(s.UploadDone, s.WaitingBytes)
+	s.UploadBytes, s.UploadDone = 0, 0
+	if s.PendingUploads == 0 {
+		return
+	}
+	s.UploadBytes = max(up.q.Batch(), s.WaitingBytes)
+	s.UploadDone = s.UploadBytes - s.WaitingBytes
+}
+
+// drive is the connected drive with the files waiting to upload.
+func (e *Engine) drive(st *storage.Stack) *fp.Tree {
+	if t, err := e.fpTreeOrErr(); err == nil {
+		return t
+	}
+	t := fp.NewTree(nil, st.VFS) // the item store didn't open
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.up != nil {
+		t.SetOptions(fp.Options{Queue: e.up.q, Hold: e.up.hold})
+	}
+	return t
+}
+
+// closing is how long a closing drive may wait for uploads: until wait has
+// passed or the app is gone. Paused uploads aren't waited for.
+func (e *Engine) closing(wait time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	if e.ctl.Paused() {
+		cancel()
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-e.hurry:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// SetPaused pauses or resumes uploads, also after a restart.
+func (e *Engine) SetPaused(p bool) {
+	e.ctl.SetPaused(p)
+	var err error
+	if p {
+		if err = os.MkdirAll(e.cfg.SupportDir, 0o700); err == nil {
+			err = os.WriteFile(e.pausedFile(), nil, 0o600)
+		}
+	} else if err = os.Remove(e.pausedFile()); errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	if err != nil {
+		log.Printf("remember that uploads are paused: %v", err)
+	}
+}
+
+func (e *Engine) pausedFile() string { return filepath.Join(e.cfg.SupportDir, "uploads-paused") }
 
 func dirAllocated(root string) int64 {
 	var n int64
@@ -1118,22 +1314,21 @@ func (e *Engine) List(p string) ([]FileInfo, error) {
 		return nil, err
 	}
 	p = clean(p)
-	infos, err := st.VFS.ReadDir(p)
+	infos, err := e.drive(st).ReadDir(context.Background(), p)
 	if err != nil {
 		return nil, err
 	}
 	t, _ := e.fpTreeOrErr()
 	out := make([]FileInfo, 0, len(infos))
 	for _, fi := range infos {
-		if fp.Junk(fi.Name()) {
-			continue
-		}
-		full := path.Join(p, fi.Name())
+		full := path.Join(p, fi.Name)
 		if t != nil && t.Buried(full) {
 			continue // deleted a moment ago; Drive is still catching up
 		}
-		f := FileInfo{Name: fi.Name(), Path: full, IsDir: fi.IsDir(), Size: fi.Size(), Modified: fi.ModTime(), Offline: e.isPinned(full)}
-		if !fi.IsDir() {
+		f := FileInfo{Name: fi.Name, Path: full, IsDir: fi.Dir, Size: fi.Size, Modified: fi.ModTime, Offline: e.isPinned(full)}
+		if fi.Queued {
+			f.OnMac = fi.Size
+		} else if !fi.Dir {
 			f.OnMac = int64(st.CachedBytes(full))
 		}
 		out = append(out, f)
@@ -1237,6 +1432,12 @@ func (e *Engine) DeleteMany(ctx context.Context, paths []string) ([]DeleteFailur
 	} else {
 		// No item store (it failed to open): remove through the VFS.
 		sem := make(chan struct{}, 8)
+		var opt fp.Options
+		e.mu.Lock()
+		if e.up != nil {
+			opt.Queue, opt.Hold = e.up.q, e.up.hold
+		}
+		e.mu.Unlock()
 		var (
 			wg sync.WaitGroup
 			mu sync.Mutex
@@ -1245,7 +1446,7 @@ func (e *Engine) DeleteMany(ctx context.Context, paths []string) ([]DeleteFailur
 			wg.Add(1)
 			go func(p string) {
 				defer wg.Done()
-				if err := fp.RemovePath(ctx, st.VFS, p, sem); err != nil {
+				if err := fp.RemoveQueued(ctx, st.VFS, p, sem, opt); err != nil {
 					mu.Lock()
 					fail(p, err)
 					mu.Unlock()
@@ -1423,8 +1624,71 @@ type DeletedItem struct {
 	origin string
 }
 
-// Trash lists Recently Deleted, newest first.
+// queuedBin: see fp.QueuedBin.
+const queuedBin = fp.QueuedBin
+
+func (e *Engine) queue() *queue.Queue {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.up == nil {
+		return nil
+	}
+	return e.up.q
+}
+
+// Trash lists Recently Deleted, newest first: the cloud's bin, and the files
+// that were deleted before they uploaded.
 func (e *Engine) Trash(ctx context.Context) ([]DeletedItem, error) {
+	out, err := e.cloudTrash(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if q := e.queue(); q != nil {
+		e.mu.Lock()
+		for _, f := range q.Bin() {
+			it := DeletedItem{ID: queuedBin + f.ID, Name: path.Base(f.Path), Size: f.Size, DeletedAt: f.Deleted,
+				ExpiresAt: f.Deleted.Add(queue.DeletedFor), origin: f.Path}
+			out = append(out, it)
+			e.trashIDs[it.ID] = true
+		}
+		e.mu.Unlock()
+		sort.SliceStable(out, func(i, j int) bool { return out[i].DeletedAt.After(out[j].DeletedAt) })
+	}
+	return out, nil
+}
+
+// restoreQueued puts a file that never uploaded back where it was, or next
+// to what is there now.
+func (e *Engine) restoreQueued(id string) error {
+	q := e.queue()
+	t, err := e.fpTreeOrErr()
+	if q == nil || err != nil {
+		return ErrNotConnected
+	}
+	entry := strings.TrimPrefix(id, queuedBin)
+	for _, f := range q.Bin() {
+		if f.ID != entry {
+			continue
+		}
+		p := t.FreePath(f.Path)
+		if err := q.Restore(entry, p); err != nil {
+			return err
+		}
+		e.mu.Lock()
+		if e.restoredTo == nil {
+			e.restoredTo = map[string]string{}
+		}
+		e.restoredTo[id] = p
+		delete(e.trashIDs, id)
+		e.mu.Unlock()
+		t.Unbury(p)
+		e.invalidateIndex()
+		return nil
+	}
+	return badRequest{errors.New("that file isn't kept any more")}
+}
+
+func (e *Engine) cloudTrash(ctx context.Context) ([]DeletedItem, error) {
 	_, ops, _, err := e.session()
 	if err != nil {
 		return nil, err
@@ -1447,9 +1711,19 @@ func (e *Engine) Trash(ctx context.Context) ([]DeletedItem, error) {
 		inBin[it.ID] = true
 	}
 	out := []DeletedItem{}
+	rejoined := false
+	plainIDs, dirs, from := map[string]bool{}, map[string]bool{}, map[string]string{}
 	for _, it := range items {
-		if it.ParentID != "" && inBin[it.ParentID] {
+		if it.ParentID != "" && inBin[it.ParentID] || it.PartOf != "" && inBin[it.PartOf] {
 			continue
+		}
+		if d, ok := ops.(*cloud.Drive); ok && it.PartOf != "" {
+			if back, err := d.Rejoin(ctx, it.ID, it.PartOf); err != nil {
+				log.Printf("put a part of a folder back in: %v", err)
+			} else if back {
+				rejoined = true
+				continue
+			}
 		}
 		var name string
 		var derr error
@@ -1458,11 +1732,14 @@ func (e *Engine) Trash(ctx context.Context) ([]DeletedItem, error) {
 		} else {
 			name, derr = st.Cipher.DecryptFileName(it.Name)
 		}
-		if derr != nil {
+		plain := derr != nil && e.wasPlain(ctx, st, it.ID, it.ParentID)
+		if plain {
+			name, plainIDs[it.ID] = it.Name, true
+		} else if derr != nil {
 			continue // not one of ours, or a different key
 		}
 		size := it.Size
-		if !it.IsFolder {
+		if !it.IsFolder && !plain {
 			if d, err := st.Cipher.DecryptedSize(it.Size); err == nil {
 				size = d
 			}
@@ -1474,6 +1751,12 @@ func (e *Engine) Trash(ctx context.Context) ([]DeletedItem, error) {
 		if when.IsZero() {
 			when = e.trashedAt(it.ID)
 		}
+		dirs[it.ID] = it.IsFolder
+		if p := e.pathInParent(it.ParentID, name); p != "" {
+			from[it.ID] = p
+		} else if it.IsFolder && !plain && name == storage.PlainFolder {
+			from[it.ID] = name // most likely
+		}
 		out = append(out, DeletedItem{ID: it.ID, Name: name, IsDir: it.IsFolder, Size: size, DeletedAt: when, ExpiresAt: when.Add(30 * 24 * time.Hour)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].DeletedAt.After(out[j].DeletedAt) })
@@ -1482,8 +1765,11 @@ func (e *Engine) Trash(ctx context.Context) ([]DeletedItem, error) {
 		ids[it.ID] = true
 	}
 	e.mu.Lock()
-	e.trashIDs = ids
+	e.trashIDs, e.plainTrash, e.trashDirs, e.trashFrom = ids, plainIDs, dirs, from
 	e.mu.Unlock()
+	if rejoined {
+		e.relist("")
+	}
 	return out, nil
 }
 
@@ -1502,9 +1788,7 @@ func (e *Engine) appTrash(ctx context.Context, st *storage.Stack) ([]DeletedItem
 		}
 		size := it.Size
 		if !it.Dir {
-			if d, err := st.Cipher.DecryptedSize(it.Size); err == nil {
-				size = d
-			}
+			size = st.FileSize(it.Path, it.Size)
 		}
 		out = append(out, DeletedItem{ID: it.ID, Name: path.Base(plain), IsDir: it.Dir, Size: size,
 			DeletedAt: it.DeletedAt, ExpiresAt: it.DeletedAt.Add(storage.TrashRetention), origin: plain})
@@ -1513,10 +1797,43 @@ func (e *Engine) appTrash(ctx context.Context, st *storage.Stack) ([]DeletedItem
 	for _, it := range out {
 		ids[it.ID] = true
 	}
+	from, plainIDs := map[string]string{}, map[string]bool{}
+	for _, it := range items {
+		if p, err := st.Trash.PlainPath(it); err == nil {
+			from[it.ID], plainIDs[it.ID] = p, st.RawPlain(it.Path)
+		}
+	}
 	e.mu.Lock()
-	e.trashIDs = ids
+	e.trashIDs, e.plainTrash, e.trashFrom = ids, plainIDs, from
 	e.mu.Unlock()
 	return out, nil
+}
+
+// pathInParent is where an item is or was, if its folder is still there.
+func (e *Engine) pathInParent(parentID, name string) string {
+	e.mu.Lock()
+	s := e.fpStore
+	e.mu.Unlock()
+	if s == nil || parentID == "" {
+		return ""
+	}
+	if r, err := s.ByDriveID(parentID); err == nil && r.Dir && r.Path != "" {
+		return r.Path + "/" + name
+	}
+	return ""
+}
+
+// deletedFrom is the path a deleted item had, "" if nobody knows.
+func (e *Engine) deletedFrom(id string) string {
+	e.mu.Lock()
+	p, s := e.trashFrom[id], e.fpStore
+	e.mu.Unlock()
+	if p == "" && s != nil {
+		if r, err := s.ByDriveID(id); err == nil {
+			p = r.Origin
+		}
+	}
+	return p
 }
 
 func (e *Engine) listedInTrash(id string) error {
@@ -1554,7 +1871,17 @@ func (e *Engine) restoreDeleted(ctx context.Context, id string) error {
 	if err := e.listedInTrash(id); err != nil {
 		return err
 	}
-	if st, err := e.stackOrErr(); err == nil && st.Trash != nil {
+	if strings.HasPrefix(id, queuedBin) {
+		return e.restoreQueued(id)
+	}
+	st, err := e.stackOrErr()
+	if err != nil {
+		return err
+	}
+	if err := e.otherKind(st, id, e.deletedFrom(id)); err != nil {
+		return err
+	}
+	if st.Trash != nil {
 		p, err := st.Trash.Restore(ctx, id)
 		if err != nil {
 			return err
@@ -1569,12 +1896,33 @@ func (e *Engine) restoreDeleted(ctx context.Context, id string) error {
 		if t, err := e.fpTreeOrErr(); err == nil {
 			t.Unbury(p) // a delete a moment ago still hides the path
 		}
-	} else if err := ops.Restore(ctx, id); err != nil {
-		return err
+	} else {
+		from := e.deletedFrom(id)
+		if err := ops.Restore(ctx, id); err != nil {
+			return err
+		}
+		// Deleted a moment ago, it would stay hidden for a while.
+		if t, err := e.fpTreeOrErr(); err == nil {
+			t.Unbury(from)
+		}
+		if e.isTrashDir(id) {
+			e.relist(from)
+		}
+		// Google lets two items have one name, and only one would show.
+		if d, ok := ops.(interface {
+			SeparateTwin(context.Context, string, func(string) (string, error)) (string, error)
+		}); ok {
+			at, err := d.SeparateTwin(ctx, id, e.restoredName(st, id))
+			if err == nil && at != "" {
+				_, raw, _ := strings.Cut(at, "/"+storage.DataFolder+"/")
+				err = st.AcceptUnder(ctx, raw)
+			}
+			if err != nil {
+				return fmt.Errorf("it was put back, but has the same name as another item: %w", err)
+			}
+		}
 	}
-	if st, err := e.stackOrErr(); err == nil {
-		st.VFS.FlushDirCache()
-	}
+	st.VFS.FlushDirCache()
 	e.invalidateIndex()
 	return nil
 }
@@ -1588,7 +1936,15 @@ func (e *Engine) DeleteForever(ctx context.Context, id string) error {
 	if err := e.listedInTrash(id); err != nil {
 		return err
 	}
-	if st, err := e.stackOrErr(); err == nil && st.Trash != nil {
+	if strings.HasPrefix(id, queuedBin) {
+		q := e.queue()
+		if q == nil {
+			return ErrNotConnected
+		}
+		if err := q.Forever(strings.TrimPrefix(id, queuedBin)); err != nil {
+			return err
+		}
+	} else if st, err := e.stackOrErr(); err == nil && st.Trash != nil {
 		if err := st.Trash.DeleteForever(ctx, id); err != nil {
 			return err
 		}
@@ -1649,6 +2005,19 @@ func (e *Engine) fileID(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	e.mu.Lock()
+	up := e.up
+	e.mu.Unlock()
+	if up != nil {
+		if q, ok := up.q.At(clean(p)); ok {
+			if q.Cloud == nil {
+				return "", errors.New("this file hasn't finished uploading yet")
+			}
+			if q.Cloud.DriveID != "" {
+				return q.Cloud.DriveID, nil
+			}
+		}
+	}
 	n, err := st.VFS.Stat(clean(p))
 	if err != nil {
 		return "", err
@@ -1688,7 +2057,7 @@ func (e *Engine) Versions(ctx context.Context, p string) ([]Version, error) {
 	out := []Version{}
 	for i, r := range revs {
 		size := r.Size
-		if d, err := st.Cipher.DecryptedSize(r.Size); err == nil {
+		if d, err := st.Cipher.DecryptedSize(r.Size); err == nil && !st.Plain(clean(p)) {
 			size = d
 		}
 		out = append(out, Version{ID: r.ID, Modified: r.Modified, Size: size, Current: i == len(revs)-1})
@@ -1730,10 +2099,12 @@ func (e *Engine) RestoreVersion(ctx context.Context, p, revisionID string, asCop
 	if err != nil {
 		return "", err
 	}
-	plain, err := st.Cipher.DecryptData(rc)
-	if err != nil {
-		rc.Close()
-		return "", err
+	plain := rc
+	if !st.Plain(p) {
+		if plain, err = st.Cipher.DecryptData(rc); err != nil {
+			rc.Close()
+			return "", err
+		}
 	}
 	defer plain.Close()
 	dst := p
@@ -1741,20 +2112,23 @@ func (e *Engine) RestoreVersion(ctx context.Context, p, revisionID string, asCop
 		ext := path.Ext(p)
 		dst = strings.TrimSuffix(p, ext) + " (" + when.Local().Format("2006-01-02 15.04") + ")" + ext
 	}
-	tmp := path.Join(path.Dir(p), ".sealdrive-restore-"+path.Base(p))
-	h, err := st.VFS.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	t, err := e.fpTreeOrErr()
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(h, plain); err != nil {
-		h.Close()
-		_ = st.VFS.Remove(tmp)
+	rec, err := t.Lookup(ctx, p)
+	if err != nil {
 		return "", err
 	}
-	if err := h.Close(); err != nil {
-		return "", err
+	// Like a save in Finder: whole on this Mac first, then uploaded.
+	if asCopy {
+		if rec, err = t.CreateFile(ctx, rec.Parent, path.Base(dst), plain, -1, when); err == nil {
+			dst = rec.Path
+		}
+	} else {
+		_, _, err = t.WriteContent(ctx, rec.ID, "", plain, -1, time.Now())
 	}
-	if err := st.VFS.Rename(tmp, dst); err != nil {
+	if err != nil {
 		return "", err
 	}
 	e.invalidateIndex()

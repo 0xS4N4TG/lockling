@@ -64,7 +64,10 @@ final class FPItem: NSObject, NSFileProviderItem {
                             : [.allowsReading, .allowsReparenting, .allowsDeleting]
         }
         var capabilities: NSFileProviderItemCapabilities = [.allowsReading, .allowsRenaming,
-            .allowsReparenting, .allowsDeleting, .allowsEvicting]
+            .allowsReparenting, .allowsDeleting]
+        // Until the cloud has it and the rest of its folder, macOS must not
+        // remove its copy.
+        if data.waiting != true { capabilities.insert(.allowsEvicting) }
         if data.dir {
             capabilities.formUnion([.allowsContentEnumerating, .allowsAddingSubItems])
         } else {
@@ -73,8 +76,20 @@ final class FPItem: NSObject, NSFileProviderItem {
         if data.noTrash != true {
             capabilities.insert(.allowsTrashing)
         }
+        if data.readOnly == true {
+            // A backup of a folder of this Mac: the next round would undo
+            // a change.
+            capabilities.subtract([.allowsWriting, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting])
+        }
+        if data.fixed == true {
+            capabilities.subtract([.allowsRenaming, .allowsReparenting, .allowsDeleting, .allowsTrashing])
+        }
         return capabilities
     }
+
+    /// False until the cloud has the file and the rest of its folder.
+    /// Finder shows it as waiting, and macOS keeps its own copy meanwhile.
+    var isUploaded: Bool { data.waiting != true }
 
     var documentSize: NSNumber? { data.dir ? nil : NSNumber(value: data.size) }
 

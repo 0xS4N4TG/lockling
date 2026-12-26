@@ -4,20 +4,21 @@ import UniformTypeIdentifiers
 // MARK: - Upload progress
 
 /// Upload progress: a line with the percentage, "Uploading" and the file
-/// name, and under it a 9 pt bar, ink on a grey track, with an
-/// optional pause button at the end of the line.
+/// name, with an optional pause button at the end; under it what was uploaded
+/// in the last minutes, and a thin bar of how much of all of it is done.
 ///
 /// The engine has no per-file cancel, so there is no cancel button.
 struct UploadPill: View {
     @EnvironmentObject var model: AppModel
     var height: CGFloat = 56
     var showsControls = true
+    var graphHeight: CGFloat = 84
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fraction: Double {
         let s = model.status
         guard s.uploadBytes > 0 else { return 0 }
-        return min(1, max(0, Double(s.uploadDone) / Double(s.uploadBytes)))
+        return min(1, max(0, Double(s.uploadDone + (s.uploadSent ?? 0)) / Double(s.uploadBytes)))
     }
 
     private var fileLine: String {
@@ -63,70 +64,23 @@ struct UploadPill: View {
                     .accessibilityLabel(paused ? "Resume uploads" : "Pause uploads")
                 }
             }
+            UploadGraph(history: model.uploadHistory, paused: paused, height: graphHeight)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Surface.track)
                     ZStack(alignment: .trailing) {
                         Capsule().fill(fill)
-                        BarHairlines()
-                        if !paused { BarFizz(active: !reduceMotion) }
                     }
-                    .frame(width: max(9, geo.size.width * fraction))
+                    .frame(width: max(4, geo.size.width * fraction))
                     .clipShape(Capsule())
                 }
             }
-            .frame(height: 12)
+            .frame(height: 4)
         }
         .animation(.easeOut(duration: reduceMotion ? 0.1 : 0.2), value: fraction)
         .animation(.easeOut(duration: 0.2), value: paused)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(Int(fraction * 100)) percent uploaded")
-    }
-}
-
-/// Fine diagonal lines across the bar's fill: static texture, a touch
-/// lighter than the fill.
-struct BarHairlines: View {
-    var body: some View {
-        Canvas { gc, size in
-            var p = Path()
-            var x: CGFloat = -size.height
-            while x < size.width {
-                p.move(to: CGPoint(x: x, y: size.height))
-                p.addLine(to: CGPoint(x: x + size.height, y: 0))
-                x += 5
-            }
-            gc.stroke(p, with: .color(Palette.onInk.opacity(0.09)), lineWidth: 0.75)
-        }
-        .allowsHitTesting(false)
-    }
-}
-
-/// A few small bubbles drifting back from the fill's leading edge.
-/// With Reduce Motion on nothing is drawn, so the bar stays still.
-struct BarFizz: View {
-    var active: Bool
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !active)) { ctx in
-            Canvas { gc, size in
-                guard active else { return }
-                let t = ctx.date.timeIntervalSinceReferenceDate
-                for i in 0..<8 {
-                    let seed = Double(i) * 12.9898
-                    let speed = 0.35 + (sin(seed) + 1) * 0.25
-                    let life = (t * speed + Double(i) / 8).truncatingRemainder(dividingBy: 1)
-                    // Born at the right end (the fill's edge), drifting left into it.
-                    let x = size.width - 3 - life * min(44, size.width * 0.8)
-                    let y = size.height / 2 + sin(t * 1.7 + seed) * size.height * 0.22 * (0.4 + life)
-                    let r = (0.9 + (cos(seed) + 1) * 0.5) * (1 - life * 0.5)
-                    let alpha = sin(life * .pi) * 0.3
-                    gc.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
-                            with: .color(Palette.onInk.opacity(alpha)))
-                }
-            }
-        }
-        .allowsHitTesting(false)
     }
 }
 
@@ -154,7 +108,7 @@ struct UploadCaption: View {
         let s = model.status
         if s.uploadBytes >= 1 << 20 {
             HStack {
-                Text("\(Fmt.bytes(s.uploadDone)) of \(Fmt.bytes(s.uploadBytes))")
+                Text("\(Fmt.bytes(s.uploadDone)) of \(Fmt.bytes(s.uploadBytes)) in \(model.storageProvider.name)")
                 Spacer()
                 if let left = timeLeft { Text(left) }
             }
@@ -166,7 +120,7 @@ struct UploadCaption: View {
 
     private var timeLeft: String? {
         let s = model.status
-        let left = s.uploadBytes - s.uploadDone
+        let left = s.uploadBytes - s.uploadDone - (s.uploadSent ?? 0)
         guard !s.paused, model.uploadRate > 1, left > 0 else { return nil }
         return "about \(Fmt.duration(Double(left) / model.uploadRate)) left"
     }

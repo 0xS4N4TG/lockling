@@ -24,7 +24,7 @@ settings:
     ENABLE_HARDENED_RUNTIME: NO
     SWIFT_VERSION: "5.0"
     MACOSX_DEPLOYMENT_TARGET: "13.0"
-    MARKETING_VERSION: "0.1.7"
+    MARKETING_VERSION: "0.1.8"
     CURRENT_PROJECT_VERSION: "1"
     DEAD_CODE_STRIPPING: YES
 targets:
@@ -89,6 +89,10 @@ targets:
         # port and token (fp-endpoint.json). PRD 5.2, method C.
         com.apple.security.temporary-exception.files.home-relative-path.read-only:
           - /Library/Application Support/Sealdrive/
+        # Where it leaves clones of files to save for the engine: a clone
+        # takes no disk space, sending the bytes would double them.
+        com.apple.security.temporary-exception.files.home-relative-path.read-write:
+          - /Library/Application Support/Sealdrive Handoff/
     settings:
       base:
         PRODUCT_NAME: SealdriveFileProvider

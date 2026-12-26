@@ -900,7 +900,7 @@ struct DeletedTab: View {
             if !model.status.connected {
                 EmptyState(title: "Lockling is locked", systemImage: "lock", text: "Unlock it to see deleted files.")
             } else if items.isEmpty && !loading {
-                EmptyState(title: "Nothing deleted", systemImage: "trash", text: "Deleted files stay here for 30 days.")
+                EmptyState(title: "Nothing deleted", systemImage: "trash", text: "Deleted files stay here for 30 days, or 7 if they hadn't uploaded.")
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -917,8 +917,8 @@ struct DeletedTab: View {
                         }
                         .cleanCard()
                         Text(model.storageProvider == .google
-                             ? "Items are removed for good 30 days after you delete them. Right-click an item to delete it now."
-                             : "Items are removed for good 30 days after you delete them. Right-click an item to delete it now. They are kept in your own \(model.storageProvider.name) and count toward its storage until then.")
+                             ? "Items are removed for good 30 days after you delete them, or 7 days if they hadn't uploaded. Right-click an item to delete it now."
+                             : "Items are removed for good 30 days after you delete them, or 7 days if they hadn't uploaded. Right-click an item to delete it now. They are kept in your own \(model.storageProvider.name) and count toward its storage until then.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)

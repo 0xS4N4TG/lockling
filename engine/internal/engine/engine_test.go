@@ -127,8 +127,8 @@ func TestEngineFlow(t *testing.T) {
 	}
 	st, _ := e.stackOrErr()
 	_ = st.VFS.MkdirAll("Projects/Film", 0o777)
-	_ = st.VFS.WriteFile("Projects/Film/harbor-reel.mov", bytes.Repeat([]byte("x"), 200000), 0o666)
-	_ = st.VFS.WriteFile("Projects/notes.txt", []byte("hi"), 0o666)
+	save(t, e, "Projects/Film/harbor-reel.mov", bytes.Repeat([]byte("x"), 200000))
+	save(t, e, "Projects/notes.txt", []byte("hi"))
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		var s Status
@@ -276,31 +276,6 @@ func TestTrashOnlyListedIDsAndSignOutClearsCache(t *testing.T) {
 	}
 	if _, err := os.Stat(cache); !os.IsNotExist(err) {
 		t.Fatalf("cache left after sign-out: %v", err)
-	}
-}
-
-func TestClearCacheNeedsEject(t *testing.T) {
-	_, c, cfg := newTestEngine(t)
-	var keys Keys
-	c.do("POST", "/vault/create", map[string]string{"password": "a good long password"}, &keys)
-	if code := c.do("POST", "/drive/connect", map[string]string{"masterKey": keys.MasterKey}, nil); code != 200 {
-		t.Fatalf("connect: %d", code)
-	}
-	cache := filepath.Join(cfg.CacheDir, keys.VaultID)
-	if code := c.do("POST", "/cache/clear", nil, nil); code != 400 {
-		t.Fatalf("clear while connected: %d", code)
-	}
-	if code := c.do("POST", "/drive/eject", nil, nil); code != 200 {
-		t.Fatalf("eject: %d", code)
-	}
-	if code := c.do("POST", "/cache/clear", nil, nil); code != 200 {
-		t.Fatalf("clear: %d", code)
-	}
-	if _, err := os.Stat(cache); !os.IsNotExist(err) {
-		t.Fatalf("cache still there: %v", err)
-	}
-	if code := c.do("POST", "/drive/connect", map[string]string{"masterKey": keys.MasterKey}, nil); code != 200 {
-		t.Fatalf("reconnect: %d", code)
 	}
 }
 

@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/gate"
-	"github.com/rclone/rclone/backend/crypt"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
 )
@@ -720,8 +719,8 @@ var (
 
 // Trash is Recently Deleted for a drive on R2, B2 or Dropbox.
 type Trash struct {
-	s      *trashStore
-	cipher *crypt.Cipher
+	s     *trashStore
+	names *names
 
 	mu sync.Mutex
 	// busy says whether a plain path is taken by something the drive has
@@ -792,9 +791,22 @@ func (t *Trash) List(ctx context.Context) ([]TrashEntry, error) {
 // PlainPath decrypts the path an item had in the drive.
 func (t *Trash) PlainPath(e TrashEntry) (string, error) {
 	if e.Dir {
-		return t.cipher.DecryptDirName(e.Path)
+		return t.names.decDir(e.Path)
 	}
-	return t.cipher.DecryptFileName(e.Path)
+	return t.names.decFile(e.Path)
+}
+
+// OpenPlain reads a deleted file as it was in the drive.
+func (t *Trash) OpenPlain(ctx context.Context, id string) (io.ReadCloser, error) {
+	r, err := t.s.record(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	rc, err := t.Open(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return t.names.decrypt(r.Path, rc)
 }
 
 // Open reads the encrypted bytes of a deleted file. The file is checked
@@ -987,9 +999,9 @@ func (t *Trash) Restore(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	if rec.Dir {
-		return t.cipher.DecryptDirName(dstRoot)
+		return t.names.decDir(dstRoot)
 	}
-	return t.cipher.DecryptFileName(dstRoot)
+	return t.names.decFile(dstRoot)
 }
 
 // errNotRestored says a deleted file didn't match the signed file list.
@@ -1072,7 +1084,7 @@ func (x *dirIndex) kind(ctx context.Context, p string) (int, error) {
 		x.t.mu.Lock()
 		busy := x.t.busy
 		x.t.mu.Unlock()
-		plain, err := x.t.cipher.DecryptFileName(p)
+		plain, err := x.t.names.decFile(p)
 		if busy != nil && err == nil {
 			if exists, dir := busy(plain); exists && dir {
 				return entryDir, nil
@@ -1096,11 +1108,8 @@ func (x *dirIndex) claim(p string, kind int) {
 // freeName returns p with its last name changed to "name (restored)" (or
 // "(restored 2)" and so on) so that nothing in the drive has it.
 func (t *Trash) freeName(ctx context.Context, x *dirIndex, p string, dir bool) (string, error) {
-	parent, leaf := parentOf(p), path.Base(p)
-	plain, err := t.cipher.DecryptFileName(leaf)
-	if dir {
-		plain, err = t.cipher.DecryptDirName(leaf)
-	}
+	parent := parentOf(p)
+	plain, err := t.names.decLeaf(p, dir)
 	if err != nil {
 		return "", err
 	}
@@ -1115,11 +1124,7 @@ func (t *Trash) freeName(ctx context.Context, x *dirIndex, p string, dir bool) (
 			label = fmt.Sprintf(" (restored %d)", n)
 		}
 		name := stem + label + ext
-		enc := t.cipher.EncryptFileName(name)
-		if dir {
-			enc = t.cipher.EncryptDirName(name)
-		}
-		cand := path.Join(parent, enc)
+		cand := path.Join(parent, t.names.encLeaf(p, name, dir))
 		kind, err := x.kind(ctx, cand)
 		if err != nil {
 			return "", err

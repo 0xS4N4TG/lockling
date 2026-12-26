@@ -171,8 +171,8 @@ struct FilesTab: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(confirmDelete.count == 1
-                 ? "It moves to Recently Deleted, where you can restore it for 30 days."
-                 : "They move to Recently Deleted, where you can restore them for 30 days.")
+                 ? "It moves to Recently Deleted, where you can restore it for 30 days, or 7 days if it hasn't uploaded yet."
+                 : "They move to Recently Deleted, where you can restore them for 30 days, or 7 days for files that haven't uploaded yet.")
         }
         .sheet(item: $versionsFor) { item in
             VersionsSheet(item: item) { Task { await load() } }.environmentObject(model)

@@ -15,6 +15,12 @@ struct FPItemData: Decodable {
     var pinned: Bool
     var trashed: Date?
     var noTrash: Bool?
+    /// Not in the cloud yet.
+    var waiting: Bool?
+    /// It can't be renamed, moved or deleted.
+    var fixed: Bool?
+    /// It can be read and deleted, but not changed.
+    var readOnly: Bool?
 }
 
 struct FPPage: Decodable {
@@ -205,6 +211,12 @@ final class EngineAPI: @unchecked Sendable {
             return NSFileProviderError(.syncAnchorExpired)
         case (_, "exists"):
             return NSFileProviderError(.filenameCollision)
+        case (_, "nameTooLong"):
+            return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteInvalidFileNameError, userInfo: [
+                NSLocalizedDescriptionKey: "The name is too long for your cloud storage once Lockling encrypts it. Use a shorter one.",
+            ])
+        case (_, "diskFull"):
+            return CocoaError(.fileWriteOutOfSpace)
         case (_, "noRoom"), (507, _):
             return NSFileProviderError(.insufficientQuota)
         case (_, "linkService"):
@@ -222,6 +234,10 @@ final class EngineAPI: @unchecked Sendable {
             return NSError(domain: NSCocoaErrorDomain, code: NSFileReadCorruptFileError, userInfo: [
                 NSLocalizedDescriptionKey: "Lockling won't open this file because it doesn't match what was last saved. Open Lockling for details.",
             ])
+        case (500..., _):
+            // Most of these are the network. cannotSynchronize would tell
+            // macOS the item is broken for good, and it would not try again.
+            return NSFileProviderError(.serverUnreachable)
         default:
             return NSFileProviderError(.cannotSynchronize)
         }
@@ -352,7 +368,32 @@ final class EngineAPI: @unchecked Sendable {
         }
     }
 
+    private static var handoffDir: URL {
+        URL(fileURLWithPath: realHome + "/Library/Application Support/Sealdrive Handoff", isDirectory: true)
+    }
+
+    /// Leaves a clone of the file for the engine, which moves it into its
+    /// queue. On one disk that is instant and takes no space. Nil when the
+    /// file can't be cloned; its bytes are then sent instead.
+    private func handOver(_ file: URL) -> URL? {
+        let to = Self.handoffDir.appendingPathComponent(UUID().uuidString)
+        guard clonefile(file.path, to.path, UInt32(CLONE_NOFOLLOW)) == 0 else { return nil }
+        chflags(to.path, 0) // a locked file's clone is locked too
+        return to
+    }
+
     private func put(_ query: [String: String], file: URL?, progress: Progress) async throws -> FPWrite {
+        if let file, let clone = handOver(file) {
+            defer { try? FileManager.default.removeItem(at: clone) } // already moved, unless it failed
+            var q = query
+            q["handoff"] = clone.lastPathComponent
+            let (data, http) = try await send("PUT", "/fp/content", q, run: { req in
+                try await self.uploadTask(req, file: nil, progress: progress)
+            })
+            if http.statusCode == 200 { return try Self.decoder.decode(FPWrite.self, from: data) }
+            // A refusal of the handoff itself; every other error is final.
+            guard http.statusCode == 400 || http.statusCode == 500 else { throw Self.error(status: http.statusCode, body: data) }
+        }
         let (data, http) = try await send("PUT", "/fp/content", query, prepare: { req in
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         }, run: { req in try await self.uploadTask(req, file: file, progress: progress) })

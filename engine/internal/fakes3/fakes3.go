@@ -27,16 +27,18 @@ type Server struct {
 
 	mu      sync.Mutex
 	objects map[string]*object
+	parts   map[string]map[int][]byte
 }
 
 type object struct {
-	data []byte
-	mod  time.Time
+	multi string
+	data  []byte
+	mod   time.Time
 }
 
 // New starts a server for a bucket. Call Close when done.
 func New(bucket string) *Server {
-	s := &Server{Bucket: bucket, objects: map[string]*object{}}
+	s := &Server{Bucket: bucket, objects: map[string]*object{}, parts: map[string]map[int][]byte{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -97,6 +99,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
+	if id := q.Get("uploadId"); id != "" || q.Has("uploads") {
+		s.multipart(w, r, key, id, q)
+		return
+	}
 	switch r.Method {
 	case http.MethodPut:
 		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
@@ -118,7 +124,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		body := o.data
 		h := w.Header()
-		h.Set("ETag", etag(o.data))
+		h.Set("ETag", o.etag())
 		h.Set("Last-Modified", o.mod.UTC().Format(http.TimeFormat))
 		if rng := r.Header.Get("Range"); rng != "" && r.Method == http.MethodGet {
 			start, end, ok := parseRange(rng, int64(len(body)))
@@ -186,14 +192,14 @@ func (s *Server) copy(w http.ResponseWriter, r *http.Request, key, src string) {
 		noSuchKey(w, false)
 		return
 	}
-	if want := r.Header.Get("X-Amz-Copy-Source-If-Match"); want != "" && want != etag(o.data) {
+	if want := r.Header.Get("X-Amz-Copy-Source-If-Match"); want != "" && want != o.etag() {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
-	s.objects[key] = &object{data: append([]byte(nil), o.data...), mod: time.Now()}
+	s.objects[key] = &object{data: append([]byte(nil), o.data...), multi: o.multi, mod: time.Now()}
 	w.Header().Set("Content-Type", "application/xml")
 	fmt.Fprintf(w, `<CopyObjectResult><ETag>%s</ETag><LastModified>%s</LastModified></CopyObjectResult>`,
-		xmlEscape(etag(o.data)), time.Now().UTC().Format(time.RFC3339))
+		xmlEscape(o.etag()), time.Now().UTC().Format(time.RFC3339))
 }
 
 func xmlEscape(s string) string {
@@ -226,7 +232,64 @@ func (s *Server) list(w http.ResponseWriter, prefix, delimiter string) {
 		}
 		o := s.objects[k]
 		fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size><ETag>%s</ETag><LastModified>%s</LastModified></Contents>",
-			xmlEscape(k), len(o.data), xmlEscape(etag(o.data)), o.mod.UTC().Format(time.RFC3339))
+			xmlEscape(k), len(o.data), xmlEscape(o.etag()), o.mod.UTC().Format(time.RFC3339))
 	}
 	_, _ = io.WriteString(w, "</ListBucketResult>")
+}
+
+func (o *object) etag() string {
+	if o.multi != "" {
+		return o.multi
+	}
+	return etag(o.data)
+}
+
+// Open counts unfinished multipart uploads and their bytes.
+func (s *Server) Open() (n int, bytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.parts {
+		n++
+		for _, b := range p {
+			bytes += int64(len(b))
+		}
+	}
+	return
+}
+
+func (s *Server) multipart(w http.ResponseWriter, r *http.Request, key, id string, q url.Values) {
+	switch {
+	case r.Method == "POST" && id == "":
+		id = fmt.Sprintf("up%d", time.Now().UnixNano())
+		s.parts[id] = map[int][]byte{}
+		fmt.Fprintf(w, "<InitiateMultipartUploadResult><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>", s.Bucket, xmlEscape(key), id)
+	case r.Method == "PUT":
+		n, _ := strconv.Atoi(q.Get("partNumber"))
+		s.mu.Unlock()
+		b, err := io.ReadAll(r.Body)
+		s.mu.Lock()
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		s.parts[id][n] = b
+		w.Header().Set("ETag", etag(b))
+	case r.Method == "POST":
+		_, _ = io.ReadAll(r.Body)
+		p := s.parts[id]
+		var all, sums []byte
+		for i := 1; i <= len(p); i++ {
+			all = append(all, p[i]...)
+			x := md5.Sum(p[i])
+			sums = append(sums, x[:]...)
+		}
+		x := md5.Sum(sums)
+		o := &object{data: all, multi: fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(x[:]), len(p)), mod: time.Now()}
+		s.objects[key] = o
+		delete(s.parts, id)
+		fmt.Fprintf(w, "<CompleteMultipartUploadResult><Key>%s</Key><ETag>%s</ETag></CompleteMultipartUploadResult>", xmlEscape(key), xmlEscape(o.multi))
+	case r.Method == "DELETE":
+		delete(s.parts, id)
+		w.WriteHeader(204)
+	}
 }

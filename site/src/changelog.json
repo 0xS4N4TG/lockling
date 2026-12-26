@@ -1,5 +1,48 @@
 [
   {
+    "version": "0.1.8",
+    "date": "2026-12-26",
+    "summary": "Files waiting to upload are kept until they're in the cloud",
+    "changes": [
+      {
+        "type": "changed",
+        "text": "Before you update: let your uploads finish, then quit Lockling. Version 0.1.7 can delete files that are still waiting to upload when it quits."
+      },
+      {
+        "type": "fixed",
+        "text": "Files waiting to upload now stay on your Mac until every file in their folder is confirmed in your cloud storage. They survive quitting, a crash and a restart, and the upload carries on afterwards."
+      },
+      {
+        "type": "fixed",
+        "text": "If macOS repeats a save without the file's content, Lockling no longer stores an empty file. It asks macOS to try again."
+      },
+      {
+        "type": "fixed",
+        "text": "Lockling stays signed in to Google during long uploads. Before, saving its list of files could stop working after about an hour."
+      },
+      {
+        "type": "fixed",
+        "text": "Making a new recovery key shows the key first. Your old key keeps working until you confirm that you saved the new one."
+      },
+      {
+        "type": "fixed",
+        "text": "Deleting a folder with many levels of folders inside now works on Google Drive."
+      },
+      {
+        "type": "changed",
+        "text": "Uploads show a graph of the last five minutes, and a pause is remembered after you quit."
+      },
+      {
+        "type": "new",
+        "text": "Experimental: copy-only backup. Lockling copies folders you choose to your cloud storage every 15 minutes and leaves the originals alone."
+      },
+      {
+        "type": "new",
+        "text": "Experimental: an unencrypted folder. Files in \"Not Encrypted\" are stored as they are, so your cloud provider can read them. It is off until you turn it on in Settings."
+      }
+    ]
+  },
+  {
     "version": "0.1.7",
     "date": "2026-12-24",
     "summary": "Big files open again",

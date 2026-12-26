@@ -46,6 +46,8 @@ type TrashItem struct {
 	Size      int64     `json:"size"` // encrypted size
 	TrashedAt time.Time `json:"trashedAt"`
 	ParentID  string    `json:"parentId"`
+	// PartOf is the ID of the deleted folder this is a part of (see deep.go).
+	PartOf string `json:"partOf,omitempty"`
 }
 
 // Revision is one stored version of a file.
@@ -140,10 +142,10 @@ const folderMime = "application/vnd.google-apps.folder"
 func (d *Drive) ListTrash(ctx context.Context) ([]TrashItem, error) {
 	var out []TrashItem
 	call := d.svc.Files.List().Q("trashed = true").Spaces("drive").PageSize(1000).
-		Fields("nextPageToken, files(id,name,mimeType,size,trashedTime,parents)")
+		Fields("nextPageToken, files(id,name,mimeType,size,trashedTime,parents,appProperties)")
 	err := call.Pages(ctx, func(l *drive.FileList) error {
 		for _, f := range l.Files {
-			it := TrashItem{ID: f.Id, Name: f.Name, IsFolder: f.MimeType == folderMime, Size: f.Size}
+			it := TrashItem{ID: f.Id, Name: f.Name, IsFolder: f.MimeType == folderMime, Size: f.Size, PartOf: f.AppProperties[markOf]}
 			if t, err := time.Parse(time.RFC3339, f.TrashedTime); err == nil {
 				it.TrashedAt = t
 			}
@@ -164,6 +166,13 @@ func (d *Drive) ListTrash(ctx context.Context) ([]TrashItem, error) {
 // folder the app can't see, such as My Drive itself, which the app-only
 // (drive.file) access never reaches.
 func (d *Drive) Restore(ctx context.Context, id string) error {
+	if err := d.untrash(ctx, id); err != nil {
+		return err
+	}
+	return d.whole(ctx, id)
+}
+
+func (d *Drive) untrash(ctx context.Context, id string) error {
 	for i := 0; id != "" && i < 64; i++ {
 		f, err := d.svc.Files.Get(id).Fields("id,trashed,parents").Context(ctx).Do()
 		if err != nil {
@@ -184,6 +193,47 @@ func (d *Drive) Restore(ctx context.Context, id string) error {
 		}
 	}
 	return nil
+}
+
+// SeparateTwin renames an item if its folder has another one of the same
+// name. newName makes the name from the one it has. It returns the path the
+// item has then, from the top folder on, or "" if it kept its name.
+func (d *Drive) SeparateTwin(ctx context.Context, id string, newName func(string) (string, error)) (string, error) {
+	f, err := d.svc.Files.Get(id).Fields("id,name,parents").Context(ctx).Do()
+	if err != nil || len(f.Parents) == 0 {
+		return "", err
+	}
+	esc := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	q := fmt.Sprintf("'%s' in parents and name = '%s' and trashed = false", f.Parents[0], esc.Replace(f.Name))
+	same, err := d.svc.Files.List().Q(q).Fields("files(id,name)").PageSize(10).Context(ctx).Do()
+	if err != nil {
+		return "", err
+	}
+	for _, other := range same.Files {
+		if other.Id == id || other.Name != f.Name {
+			continue
+		}
+		name, err := newName(f.Name)
+		if err != nil {
+			return "", err
+		}
+		if _, err = d.svc.Files.Update(id, &drive.File{Name: name}).Context(ctx).Do(); err != nil {
+			return "", err
+		}
+		at := name
+		for up, i := f.Parents, 0; len(up) > 0 && i < 64; i++ {
+			dir, err := d.svc.Files.Get(up[0]).Fields("name,parents").Context(ctx).Do()
+			if isNotFound(err) {
+				break // My Drive itself, which this app can't see
+			}
+			if err != nil {
+				return "", err
+			}
+			at, up = dir.Name+"/"+at, dir.Parents
+		}
+		return at, nil
+	}
+	return "", nil
 }
 
 func isNotFound(err error) bool {
@@ -217,6 +267,15 @@ func (d *Drive) DeleteForever(ctx context.Context, id string) error {
 	}
 	if !f.Trashed {
 		return errors.New("that item isn't in Recently Deleted")
+	}
+	parts, err := d.parts(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, p := range parts {
+		if err := d.svc.Files.Delete(p.Id).Context(ctx).Do(); err != nil && !isNotFound(err) {
+			return err
+		}
 	}
 	return d.svc.Files.Delete(id).Context(ctx).Do()
 }

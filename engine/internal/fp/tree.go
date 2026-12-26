@@ -12,6 +12,8 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/vfs"
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/queue"
 )
 
 // Tree keeps the item store in step with the drive as the VFS sees it,
@@ -62,6 +64,11 @@ type entry struct {
 	ModTime time.Time
 	DriveID string
 	MD5     string
+	Tag     string // see Record.Tag
+	// queued: from the upload queue. For a folder, that means the cloud
+	// didn't list it but files inside it are waiting.
+	queued bool
+	unsent bool // and not in the cloud yet
 }
 
 func (t *Tree) dir(p string) (*vfs.Dir, error) {
@@ -80,6 +87,14 @@ func (t *Tree) dir(p string) (*vfs.Dir, error) {
 }
 
 func (t *Tree) list(ctx context.Context, p string) ([]entry, error) {
+	stored, err := t.listCloud(ctx, p)
+	if t.opt.Queue == nil {
+		return stored, err
+	}
+	return t.withQueued(p, stored, err)
+}
+
+func (t *Tree) listCloud(ctx context.Context, p string) ([]entry, error) {
 	d, err := t.dir(p)
 	if err != nil {
 		return nil, err
@@ -112,6 +127,9 @@ func nodeEntry(ctx context.Context, n vfs.Node) entry {
 	}
 	if o, ok := de.(fs.Object); ok {
 		base := fs.UnWrapObject(o)
+		if base != nil && base.Fs() != nil && !base.Fs().Features().SlowHash {
+			e.Tag = queue.TagOf(ctx, o)
+		}
 		if base != nil && base.Fs() != nil && !base.Fs().Features().SlowHash && base.Fs().Hashes().Contains(hash.MD5) {
 			if sum, err := base.Hash(ctx, hash.MD5); err == nil {
 				e.MD5 = sum
@@ -146,7 +164,8 @@ func (t *Tree) Buried(p string) bool {
 }
 
 // Unbury forgets that p (or a folder above it) was just deleted, after
-// the item was restored, so the next listing shows it again.
+// the item was restored, so the next listing shows it again. "" is for one
+// whose path isn't known, and forgets all.
 func (t *Tree) Unbury(p string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -155,7 +174,7 @@ func (t *Tree) Unbury(p string) {
 
 func (t *Tree) unbury(p string) {
 	for q := range t.tomb {
-		if p == q || strings.HasPrefix(p, q+"/") {
+		if p == "" || p == q || strings.HasPrefix(p, q+"/") {
 			delete(t.tomb, q)
 		}
 	}
@@ -225,6 +244,9 @@ func Junk(name string) bool {
 // a file still on this Mac has nanoseconds. A checksum only counts when
 // both sides have one, so a finished upload doesn't look like an edit.
 func contentChanged(r *Record, e entry) bool {
+	if queue.Comparable(r.Tag, e.Tag) {
+		return r.Size != e.Size || !queue.SameVersion(r.Tag, e.Tag)
+	}
 	if r.Size != e.Size || r.ModTime.Unix() != e.ModTime.Unix() {
 		return true
 	}
@@ -251,6 +273,27 @@ func (t *Tree) FullSynced() bool {
 // backend gives object IDs.
 func (t *Tree) SyncIDs(ctx context.Context, ids ...string) error {
 	return t.sync(ctx, ids, false)
+}
+
+// SyncUnder lists a folder with everything in it.
+func (t *Tree) SyncUnder(ctx context.Context, id string) error {
+	return t.sync(ctx, []string{id}, true)
+}
+
+// Relist forgets what is known of a folder and lists it with everything in
+// it; the whole drive if it isn't known.
+func (t *Tree) Relist(ctx context.Context, p string) error {
+	if r, err := t.S.ByPath(p); err == nil && p != "" && r.Dir {
+		Forget(t.V, p)
+		if d, err := t.dir(p); err == nil {
+			d.ForgetAll()
+		}
+		return t.SyncUnder(ctx, r.ID)
+	}
+	if root, err := t.V.Root(); err == nil {
+		root.ForgetAll()
+	}
+	return t.SyncAll(ctx)
 }
 
 // SyncAll lists the whole drive.
@@ -444,6 +487,10 @@ func (t *Tree) apply(batch []listing) ([]string, error) {
 					}
 					continue
 				}
+				if cur != nil && cur.Dir != e.Dir && unsentUnder(tx, cur) {
+					keep[dir.ID][cur.ID] = true // see Phase B
+					continue
+				}
 				if cur != nil && cur.Dir != e.Dir {
 					if err := remove(tx, cur); err != nil {
 						return err
@@ -476,7 +523,7 @@ func (t *Tree) apply(batch []listing) ([]string, error) {
 				}
 				if cur == nil {
 					cur = &Record{ID: newID(), Parent: dir.ID, Name: e.Name, Path: join(dir.Path, e.Name), Dir: e.Dir,
-						Size: e.Size, ModTime: e.ModTime, DriveID: e.DriveID, MD5: e.MD5, Gen: 1}
+						Size: e.Size, ModTime: e.ModTime, DriveID: e.DriveID, MD5: e.MD5, Tag: e.Tag, Gen: 1, Unsent: e.unsent, InQueue: e.queued && !e.Dir}
 					if err := putRecord(tx, cur, ""); err != nil {
 						return err
 					}
@@ -490,7 +537,16 @@ func (t *Tree) apply(batch []listing) ([]string, error) {
 					continue
 				}
 				keep[dir.ID][cur.ID] = true
-				changed := false
+				if e.queued && e.Dir || cur.Unsent && !e.queued {
+					// Nothing newer than what the record says: a folder the
+					// cloud has yet to get, or the cloud's older version of
+					// a file whose new content hasn't uploaded.
+					continue
+				}
+				changed := e.queued && (cur.Unsent != e.unsent || !cur.InQueue)
+				if e.queued {
+					cur.Unsent, cur.InQueue = e.unsent, true
+				}
 				if !cur.Dir && contentChanged(cur, e) {
 					cur.Gen++
 					changed = true
@@ -501,6 +557,9 @@ func (t *Tree) apply(batch []listing) ([]string, error) {
 				}
 				if e.MD5 != "" && cur.MD5 != e.MD5 {
 					cur.MD5 = e.MD5
+				}
+				if e.Tag != "" || changed && !e.queued {
+					cur.Tag = e.Tag
 				}
 				if e.DriveID != "" && cur.DriveID != e.DriveID {
 					cur.DriveID = e.DriveID
@@ -528,6 +587,11 @@ func (t *Tree) apply(batch []listing) ([]string, error) {
 				if r, err := getRecord(tx, id); err == nil {
 					if t.isHeld(r.Path) {
 						continue // mid-rename: its old name is gone, the record isn't
+					}
+					if unsentUnder(tx, r) {
+						// Not in the cloud because it hasn't uploaded. Told
+						// it is gone, Finder would delete its own copy.
+						continue
 					}
 					if err := remove(tx, r); err != nil {
 						return err
@@ -610,7 +674,7 @@ func (t *Tree) Watch(ctx context.Context, poll, full time.Duration, onErr func(e
 		intervals <- poll
 		defer close(intervals)
 	} else {
-		full = poll
+		full = poll * 10 // a listing of every folder, which some providers bill
 	}
 	tick := time.NewTicker(full)
 	defer tick.Stop()

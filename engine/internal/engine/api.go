@@ -178,13 +178,18 @@ func (e *Engine) Handler(shutdown func()) http.Handler {
 		}
 		return m{}, e.ChangePassword(r.Context(), in.MasterKey, in.NewPassword)
 	})
+	// A new key changes nothing yet: it is shown and saved first, and only
+	// then put to use.
+	post("/vault/recovery-key/new", func(r *http.Request) (any, error) {
+		return m{"recoveryKey": vault.NewRecoveryKey().String()}, nil
+	})
 	post("/vault/recovery-key", func(r *http.Request) (any, error) {
-		var in struct{ MasterKey string }
+		var in struct{ MasterKey, RecoveryKey string }
 		if err := decode(r, &in); err != nil {
 			return nil, err
 		}
-		k, err := e.NewRecoveryKey(r.Context(), in.MasterKey)
-		return m{"recoveryKey": k}, err
+		warning, err := e.UseRecoveryKey(r.Context(), in.MasterKey, in.RecoveryKey)
+		return m{"warning": warning}, err
 	})
 
 	post("/drive/connect", func(r *http.Request) (any, error) {
@@ -201,9 +206,41 @@ func (e *Engine) Handler(shutdown func()) http.Handler {
 		return e.Status(), err
 	})
 	post("/drive/eject", func(r *http.Request) (any, error) { err := e.Eject(); return e.Status(), err })
-	post("/cache/clear", func(r *http.Request) (any, error) { return m{}, e.ClearCache(r.Context()) })
 	post("/uploads/pause", func(r *http.Request) (any, error) { e.SetPaused(true); return e.Status(), nil })
 	post("/uploads/resume", func(r *http.Request) (any, error) { e.SetPaused(false); return e.Status(), nil })
+
+	post("/unencrypted", func(r *http.Request) (any, error) {
+		var in struct{ On bool }
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		err := e.SetPlainAllowed(r.Context(), in.On)
+		return e.Status(), err
+	})
+
+	// Folders of this Mac that are copied into the drive (see backup.go).
+	get("/backups", func(r *http.Request) (any, error) { return e.Backups() })
+	post("/backups/add", func(r *http.Request) (any, error) {
+		var in struct{ Path string }
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		if err := e.AddBackup(in.Path); err != nil {
+			return nil, err
+		}
+		return e.Backups()
+	})
+	post("/backups/remove", func(r *http.Request) (any, error) {
+		var in struct{ ID string }
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		if err := e.RemoveBackup(in.ID); err != nil {
+			return nil, err
+		}
+		return e.Backups()
+	})
+	post("/backups/run", func(r *http.Request) (any, error) { return m{}, e.RunBackups() })
 
 	get("/files", func(r *http.Request) (any, error) { return e.List(r.URL.Query().Get("path")) })
 	post("/share", func(r *http.Request) (any, error) {

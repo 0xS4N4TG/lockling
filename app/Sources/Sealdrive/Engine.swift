@@ -43,13 +43,25 @@ struct EngineStatus: Codable, Equatable {
     var uploads: [UploadView]?
     var pendingUploads: Int
     var uploadBytes: Int64
+    /// Confirmed by the cloud.
     var uploadDone: Int64
+    /// Sent, but not confirmed yet.
+    var uploadSent: Int64?
+    /// Size of the files that aren't proven to be in the cloud yet.
+    var waitingBytes: Int64?
+    /// Also counts files that uploaded and wait for the rest of their folder.
+    var inQueue: Int?
     var onMacBytes: Int64
     var tokenGen: Int
     var lastError: String?
     var integrity: IntegrityView?
     /// Moves whenever Finder has something new to show.
     var fpAnchor: String?
+    /// The folder for files that aren't encrypted is on.
+    var unencrypted: Bool?
+    /// How many times something private moved there, and the last of it.
+    var exposed: Int?
+    var exposedName: String?
 
     static let empty = EngineStatus(signedIn: false, account: nil, hasVault: false, vaultId: nil, connected: false,
                                     paused: false, uploads: [], pendingUploads: 0,
@@ -174,6 +186,8 @@ struct EngineConfig: Encodable {
     var supportDir: String
     var cacheDir: String
     var oldCacheDir: String
+    var queueDir: String
+    var handoffDir: String
     var apiToken: String
     var topFolder: String
 }
@@ -327,6 +341,19 @@ final class EngineClient: @unchecked Sendable {
 
     func post<T: Decodable>(_ path: String, _ body: [String: Any] = [:]) async throws -> T {
         try await request("POST", path, query: [:], body: body)
+    }
+
+    /// Sends a file's content from this Mac.
+    func upload(_ file: URL, itemID: String, base: String) async throws {
+        guard port > 0, isRunning, var comps = URLComponents(string: "http://127.0.0.1:\(port)/fp/content") else { throw EngineError.notRunning() }
+        comps.queryItems = [URLQueryItem(name: "id", value: itemID), URLQueryItem(name: "base", value: base)]
+        guard let url = comps.url else { throw EngineError.notRunning() }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.setValue("Bearer \(apiToken)", forHTTPHeaderField: "Authorization")
+        let (_, resp) = try await session.upload(for: req, fromFile: file)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else { throw EngineError(message: "The engine answered with error \(code).", kind: "error", status: code) }
     }
 
     /// GET for lists: Go may send `null` for an empty list.

@@ -41,6 +41,16 @@
 	<string>@CLOUDFLARE_SCOPES@</string>
 	<key>SealdriveDropboxAppKey</key>
 	<string>@DROPBOX_APP_KEY@</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Lockling reads this folder only to copy it into your backup, if you added it.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Lockling reads this folder only to copy it into your backup, if you added it.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Lockling reads this folder only to copy it into your backup, if you added it.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Lockling reads this folder only to copy it into your backup, if you added it.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Lockling reads this folder only to copy it into your backup, if you added it.</string>
 	<key>SUFeedURL</key>
 	<string>@SPARKLE_FEED@</string>
 	<key>SUPublicEDKey</key>

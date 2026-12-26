@@ -33,10 +33,7 @@ func TestFilesWaitingAtQuitSurviveARestart(t *testing.T) {
 	if left, err := e.eject(50 * time.Millisecond); left != 1 || err != nil {
 		t.Fatalf("eject: %d left, %v", left, err)
 	}
-	// Neither of these may take the waiting file with it.
-	if code := c.do("POST", "/cache/clear", nil, nil); code != 200 {
-		t.Fatalf("clear cache: %d", code)
-	}
+	// This must not take the waiting file with it.
 	if code := c.do("POST", "/signout", nil, nil); code != 409 {
 		t.Fatalf("sign-out with a file waiting: %d", code)
 	}
@@ -44,6 +41,10 @@ func TestFilesWaitingAtQuitSurviveARestart(t *testing.T) {
 	if code := c.do("POST", "/drive/connect", connect, nil); code != 200 {
 		t.Fatalf("reconnect: %d", code)
 	}
+	if !e.Status().Paused {
+		t.Error("the pause was forgotten")
+	}
+	c.do("POST", "/uploads/resume", nil, nil)
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		tree, err := e.fpTreeOrErr()

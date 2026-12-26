@@ -22,7 +22,6 @@ import (
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/share"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
-	"github.com/rclone/rclone/vfs"
 )
 
 // ShareBase is the page that opens share links. The part after # (Drive
@@ -188,11 +187,11 @@ func (e *Engine) Share(ctx context.Context, p string, ttl time.Duration) (*Share
 	if p == "" {
 		return nil, errors.New("the whole drive can't be shared; pick a folder or a file")
 	}
-	n, err := st.VFS.Stat(p)
+	n, err := e.drive(st).Stat(p)
 	if err != nil {
 		return nil, err
 	}
-	name, size, dir := path.Base(p), n.Size(), n.IsDir()
+	name, size, dir := path.Base(p), n.Size, n.Dir
 	if dir {
 		name, size = name+".zip", 0 // the zip's size is known only after it is made
 	}
@@ -344,10 +343,10 @@ func (e *Engine) buildShareCopy(ctx context.Context, s ShareInfo, key *[share.Ke
 	go func() {
 		var err error
 		if s.Dir {
-			plain, err = e.zipShare(ctx, st.VFS, s, key, pw)
+			plain, err = e.zipShare(ctx, e.drive(st), s, key, pw)
 		} else {
 			plain = s.Size
-			err = e.sealFile(ctx, st.VFS, s, key, pw)
+			err = e.sealFile(ctx, e.drive(st), s, key, pw)
 		}
 		pw.CloseWithError(err)
 	}()
@@ -384,8 +383,8 @@ func (e *Engine) buildShareCopy(ctx context.Context, s ShareInfo, key *[share.Ke
 }
 
 // sealFile writes the share copy of one file to w.
-func (e *Engine) sealFile(ctx context.Context, v *vfs.VFS, s ShareInfo, key *[share.KeySize]byte, w io.Writer) error {
-	h, err := v.OpenFile(s.Path, os.O_RDONLY, 0)
+func (e *Engine) sealFile(ctx context.Context, v *fp.Tree, s ShareInfo, key *[share.KeySize]byte, w io.Writer) error {
+	h, _, err := v.Open(s.Path)
 	if err != nil {
 		return err
 	}
@@ -397,7 +396,7 @@ func (e *Engine) sealFile(ctx context.Context, v *vfs.VFS, s ShareInfo, key *[sh
 // compressed, so it is fast and size-for-size) of every file in it,
 // sealed as a stream (SDSHARE3 with no size in its meta) because the length
 // isn't known until it is done.
-func (e *Engine) zipShare(ctx context.Context, v *vfs.VFS, s ShareInfo, key *[share.KeySize]byte, w io.Writer) (int64, error) {
+func (e *Engine) zipShare(ctx context.Context, v *fp.Tree, s ShareInfo, key *[share.KeySize]byte, w io.Writer) (int64, error) {
 	sw, err := share.NewWriter(w, s.Name, -1, key)
 	if err != nil {
 		return 0, err
@@ -416,7 +415,7 @@ func (e *Engine) zipShare(ctx context.Context, v *vfs.VFS, s ShareInfo, key *[sh
 }
 
 // zipTree adds the folder at dir to zw under the name prefix.
-func zipTree(ctx context.Context, v *vfs.VFS, zw *zip.Writer, dir, prefix string) error {
+func zipTree(ctx context.Context, v *fp.Tree, zw *zip.Writer, dir, prefix string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -424,39 +423,34 @@ func zipTree(ctx context.Context, v *vfs.VFS, zw *zip.Writer, dir, prefix string
 	if err != nil {
 		return err
 	}
-	d, ok := n.(*vfs.Dir)
-	if !ok {
+	if !n.Dir {
 		return fmt.Errorf("%s is not a folder", dir)
 	}
-	kids, err := d.ReadDirAll()
+	kids, err := v.ReadDir(ctx, dir)
 	if err != nil {
 		return err
 	}
-	sort.Slice(kids, func(i, j int) bool { return kids[i].Name() < kids[j].Name() })
 	// The folder itself, so empty folders survive.
-	if _, err := zw.CreateHeader(&zip.FileHeader{Name: prefix, Method: zip.Store, Modified: n.ModTime()}); err != nil {
+	if _, err := zw.CreateHeader(&zip.FileHeader{Name: prefix, Method: zip.Store, Modified: n.ModTime}); err != nil {
 		return err
 	}
 	for _, k := range kids {
-		if fp.Junk(k.Name()) {
-			continue // Finder litter isn't the person's file
-		}
-		p := path.Join(dir, k.Name())
-		if k.IsDir() {
-			if err := zipTree(ctx, v, zw, p, prefix+k.Name()+"/"); err != nil {
+		p := path.Join(dir, k.Name)
+		if k.Dir {
+			if err := zipTree(ctx, v, zw, p, prefix+k.Name+"/"); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := zipFile(ctx, v, zw, p, prefix+k.Name(), k.ModTime()); err != nil {
+		if err := zipFile(ctx, v, zw, p, prefix+k.Name, k.ModTime); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func zipFile(ctx context.Context, v *vfs.VFS, zw *zip.Writer, p, name string, mod time.Time) error {
-	h, err := v.OpenFile(p, os.O_RDONLY, 0)
+func zipFile(ctx context.Context, v *fp.Tree, zw *zip.Writer, p, name string, mod time.Time) error {
+	h, _, err := v.Open(p)
 	if err != nil {
 		return err
 	}

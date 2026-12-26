@@ -67,8 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pending = max(model.status.pendingUploads, model.status.uploadList.count)
         if pending > 0 {
             let alert = NSAlert()
-            alert.messageText = pending == 1 ? "1 file is still uploading" : "\(pending) files are still uploading"
-            alert.informativeText = "Lockling keeps uploading for up to 2 minutes before it quits. Files that don\u{2019}t finish stay on this Mac and upload the next time you open Lockling."
+            alert.messageText = pending == 1 ? "1 file hasn\u{2019}t uploaded yet" : "\(pending) files haven\u{2019}t uploaded yet"
+            alert.informativeText = (model.status.connected && !model.status.paused
+                ? "Lockling keeps uploading for up to 2 minutes before it quits. " : "")
+                + "Files that don\u{2019}t finish aren\u{2019}t deleted: they stay on this Mac and upload the next time you open and unlock Lockling."
             alert.addButton(withTitle: "Quit")
             alert.addButton(withTitle: "Cancel")
             NSApp.activate(ignoringOtherApps: true)

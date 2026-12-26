@@ -613,6 +613,10 @@ struct RecoveryKeyView: View {
     var key: String
     var title: String
     var subtitle: String
+    var doneTitle = "Continue"
+    var busy = false
+    var error: String?
+    var onCancel: (() -> Void)?
     var onDone: () -> Void
     @State private var saved = false
     @State private var copied = false
@@ -652,12 +656,17 @@ struct RecoveryKeyView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { saved.toggle() }
+            if let error { ErrorLine(text: error) }
             HStack {
                 Spacer()
-                Button("Continue", action: onDone)
+                if busy { ProgressView().controlSize(.small) }
+                if let onCancel {
+                    Button("Cancel", action: onCancel).glassButton().disabled(busy)
+                }
+                Button(doneTitle, action: onDone)
                     .glassButton(prominent: true)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!saved)
+                    .disabled(!saved || busy)
             }
         }
     }
@@ -671,7 +680,11 @@ struct RecoveryKeyView: View {
         panel.nameFieldStringValue = "Lockling Recovery Key.txt"
         panel.allowedContentTypes = [.plainText]
         if panel.runModal() == .OK, let url = panel.url {
-            try? keyText.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try keyText.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                NSAlert(error: error).runModal() // it must not look saved
+            }
         }
     }
 

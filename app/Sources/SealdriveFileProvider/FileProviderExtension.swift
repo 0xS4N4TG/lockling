@@ -168,6 +168,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         return d
     }
 
+    /// Whether macOS handed over the content it says the item has. After a
+    /// broken connection it can repeat a request without it. Saving that
+    /// would make an empty file, and macOS would take the real one for
+    /// uploaded and may remove it from this Mac.
+    private static func hasContent(_ url: URL?, of item: NSFileProviderItem) -> Bool {
+        let told: NSNumber? = item.documentSize ?? nil
+        guard let url else { return told?.int64Value == 0 }
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return false }
+        return st.st_size > 0 || (told?.int64Value ?? 0) == 0
+    }
+
+    /// The file an earlier try of this request already saved, if it did:
+    /// the same name, size and date (the engine keeps whole seconds).
+    private func alreadySaved(_ item: NSFileProviderItem, in parent: String) async throws -> FPItemData? {
+        guard let size: NSNumber = item.documentSize ?? nil,
+              let date: Date = item.contentModificationDate ?? nil,
+              let hit = try await existing(named: item.filename, in: parent), !hit.dir,
+              hit.size == size.int64Value,
+              abs(hit.modTime.timeIntervalSince(date)) < 1.001 else { return nil }
+        return hit
+    }
+
     /// Finds an item by name in a folder; used when the system re-imports
     /// items that may already be in the drive.
     private func existing(named name: String, in parent: String) async throws -> FPItemData? {
@@ -212,11 +235,23 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         made = hit
                     }
                 } else {
-                    if options.contains(.mayAlreadyExist), let hit = try await existing(named: name, in: parent), !hit.dir,
-                       let size = itemTemplate.documentSize ?? nil, size.int64Value == hit.size {
-                        // Re-import of a file the drive already has.
+                    if options.contains(.mayAlreadyExist), url == nil {
+                        // A re-import of a file that has no content on this
+                        // Mac: it can only be the drive's. Never make an
+                        // empty one in its place.
+                        guard let hit = try await existing(named: name, in: parent), !hit.dir else {
+                            throw NSFileProviderError(.noSuchItem)
+                        }
+                        made = hit
+                    } else if !Self.hasContent(url, of: itemTemplate) {
+                        guard let hit = try await alreadySaved(itemTemplate, in: parent) else {
+                            fpLog.error("macOS sent a new file without its content; asking again")
+                            throw NSFileProviderError(.serverUnreachable) // macOS tries again
+                        }
                         made = hit
                     } else {
+                        // With content, the engine compares it: the same
+                        // name and size don't make it the same file.
                         let w = try await api.create(parent: parent, name: name, contents: url,
                                                      modTime: Self.modTime(itemTemplate, fields), progress: progress)
                         made = w.item
@@ -248,6 +283,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 // the engine keeps both: this upload becomes a conflicted
                 // copy and Finder fetches the drive's version.
                 if changedFields.contains(.contents), !current.dir {
+                    // Without its content a file would be saved empty.
+                    guard Self.hasContent(newContents, of: item) else {
+                        fpLog.error("macOS sent an edit without its content; asking again")
+                        throw NSFileProviderError(.serverUnreachable) // macOS tries again
+                    }
                     let w = try await api.write(id: id, base: base, contents: newContents,
                                                 modTime: Self.modTime(item, changedFields), progress: progress)
                     current = w.item

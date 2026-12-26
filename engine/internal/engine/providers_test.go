@@ -185,7 +185,7 @@ func TestBackblazeEndToEnd(t *testing.T) {
 	}
 	st, _ := e.stackOrErr()
 	_ = st.VFS.MkdirAll("Projects", 0o777)
-	_ = st.VFS.WriteFile("Projects/notes.txt", []byte("secret notes"), 0o666)
+	save(t, e, "Projects/notes.txt", []byte("secret notes"))
 	waitFor(t, "the file to reach B2", func() bool {
 		for _, n := range srv.Names() {
 			if strings.HasPrefix(n, "Sealdrive/data/") && !strings.HasSuffix(n, ".lockling-dir") {
@@ -327,7 +327,7 @@ func TestDropboxEndToEnd(t *testing.T) {
 	}
 	st, _ := e.stackOrErr()
 	_ = st.VFS.MkdirAll("Projects", 0o777)
-	_ = st.VFS.WriteFile("Projects/notes.txt", []byte("secret notes"), 0o666)
+	save(t, e, "Projects/notes.txt", []byte("secret notes"))
 	// Count the encrypted data files (the signed file list changes too).
 	dataFiles := func() int {
 		n := 0

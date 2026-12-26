@@ -7,11 +7,15 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/rclone/rclone/vfs"
+
+	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/queue"
 )
 
 // PageSize is how many items a page of children, changes or the working
@@ -40,6 +44,7 @@ func Handler(tree func() (*Tree, error), classify Classifier) http.Handler {
 	mux.HandleFunc("POST /fp/delete", h.delete)
 	mux.HandleFunc("POST /fp/pin", h.pin)
 	mux.HandleFunc("POST /fp/renew", h.renew)
+	mux.HandleFunc("GET /fp/unsent", h.unsent)
 	return mux
 }
 
@@ -62,6 +67,14 @@ func (h *handler) fail(w http.ResponseWriter, err error) {
 		code, kind = http.StatusConflict, "versionChanged"
 	case errors.Is(err, ErrExists), errors.Is(err, vfs.EEXIST):
 		code, kind = http.StatusConflict, "exists"
+	case errors.Is(err, syscall.ENOSPC):
+		code, kind = http.StatusInsufficientStorage, "diskFull"
+	case errors.Is(err, queue.ErrNameTooLong):
+		code, kind = http.StatusBadRequest, "nameTooLong"
+	case errors.Is(err, ErrOffline):
+		code, kind = http.StatusGatewayTimeout, "offline" // 503 means signed out to the extension
+	case errors.Is(err, ErrUnsent):
+		code, kind = http.StatusInternalServerError, "unsent"
 	case errors.Is(err, ErrNoRoom), strings.Contains(err.Error(), "storageQuotaExceeded"):
 		code, kind = http.StatusInsufficientStorage, "noRoom"
 	default:
@@ -86,6 +99,15 @@ func ok(w http.ResponseWriter, v any) {
 func (t *Tree) itemView(r *Record) Item {
 	item := r.Item()
 	item.NoTrash = t.opt.Bin == nil
+	item.ReadOnly = r.Parent != TrashID && t.opt.ReadOnly != nil && t.opt.ReadOnly(r.Path)
+	item.Fixed = r.Parent == RootID && t.fixed(r.Path)
+	if r.Dir || r.Parent == TrashID {
+		return item
+	}
+	if r.Unsent || r.InQueue {
+		item.Waiting = true
+		item.MetadataVersion += "-w" // so the system notices when it ends
+	}
 	return item
 }
 
@@ -269,18 +291,16 @@ func (h *handler) getContent(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, ErrVersionChanged)
 		return
 	}
-	f, err := t.V.OpenFile(rec.Path, os.O_RDONLY, 0)
+	if _, ok := t.queued(rec.Path); rec.Unsent && !ok {
+		h.fail(w, ErrUnsent) // not the cloud's older version instead
+		return
+	}
+	f, size, err := t.Open(rec.Path)
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		h.fail(w, err)
-		return
-	}
-	size := fi.Size()
 	w.Header().Set("X-Sealdrive-Content-Version", rec.ContentVersion)
 	w.Header().Set("Accept-Ranges", "bytes")
 	if size == 0 {
@@ -408,11 +428,22 @@ func (h *handler) putContent(w http.ResponseWriter, r *http.Request) {
 	var (
 		rec, conflict *Record
 		err           error
+		body          io.Reader = r.Body
 	)
+	if name := q.Get("handoff"); name != "" {
+		// Only a plain name, so nothing outside the folder is ever moved.
+		at := filepath.Join(t.opt.HandoffDir, name)
+		st, serr := os.Lstat(at)
+		if t.opt.HandoffDir == "" || t.opt.Queue == nil || filepath.Base(name) != name || serr != nil || !st.Mode().IsRegular() {
+			h.fail(w, badRequest{errors.New("no such file to take over")})
+			return
+		}
+		body, size = Handoff{at}, st.Size()
+	}
 	if id := q.Get("id"); id != "" {
-		rec, conflict, err = t.WriteContent(r.Context(), id, q.Get("base"), r.Body, size, mod)
+		rec, conflict, err = t.WriteContent(r.Context(), id, q.Get("base"), body, size, mod)
 	} else {
-		rec, err = t.CreateFile(r.Context(), q.Get("parent"), q.Get("name"), r.Body, size, mod)
+		rec, err = t.CreateFile(r.Context(), q.Get("parent"), q.Get("name"), body, size, mod)
 	}
 	if err != nil {
 		h.fail(w, err)
@@ -514,4 +545,19 @@ func (h *handler) renew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok(w, map[string]int{"renewed": n})
+}
+
+// unsent lists the files only Finder has: they never reached the cloud, and
+// the upload queue lost them. The app sends them again from Finder's copy.
+func (h *handler) unsent(w http.ResponseWriter, r *http.Request) {
+	t := h.open(w)
+	if t == nil {
+		return
+	}
+	list, err := t.Unsent()
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	ok(w, page{Items: t.items(list)})
 }

@@ -68,7 +68,7 @@ final class FinderDomain: ObservableObject {
         do {
             let existing = try await NSFileProviderManager.domains()
             for d in existing where d.identifier != id {
-                try? await NSFileProviderManager.remove(d)
+                await Self.removeKeepingUnsaved(d)
             }
             // Always build the domain from the current display name rather
             // than reusing the registered object. NSFileProviderDomain's
@@ -118,14 +118,22 @@ final class FinderDomain: ObservableObject {
         }
     }
 
-    /// Removes the Lockling location from Finder. Files that were never
-    /// uploaded can't be left there: the engine has them in its upload
-    /// queue already.
+    /// Removes a location but not files macOS hasn't handed to the engine
+    /// yet: a plain remove deletes those, and nothing else has them. macOS
+    /// moves them to a folder, which is shown so they aren't overlooked.
+    private static func removeKeepingUnsaved(_ d: NSFileProviderDomain) async {
+        guard let kept = try? await NSFileProviderManager.remove(d, mode: .preserveDirtyUserData) else { return }
+        let inside = (try? FileManager.default.contentsOfDirectory(atPath: kept.path)) ?? []
+        if !inside.isEmpty { NSWorkspace.shared.activateFileViewerSelecting([kept]) }
+    }
+
+    /// Removes the Lockling location from Finder. Files still waiting to
+    /// upload stay with the engine, which has its own copies.
     func remove() async {
         watchTask?.cancel()
         let domains = (try? await NSFileProviderManager.domains()) ?? []
         for d in domains {
-            try? await NSFileProviderManager.remove(d)
+            await Self.removeKeepingUnsaved(d)
         }
         domain = nil
         rootURL = nil
@@ -190,11 +198,21 @@ final class FinderDomain: ObservableObject {
         signal()
     }
 
+    /// macOS puts off items that failed because the server couldn't be
+    /// reached or was full. Tell it now and then that it may try again.
+    func retryFailed() {
+        guard state == .on, let m = manager, Date().timeIntervalSince(lastRetry) > 120 else { return }
+        lastRetry = Date()
+        for code in [NSFileProviderError.serverUnreachable, .insufficientQuota, .notAuthenticated] {
+            m.signalErrorResolved(NSFileProviderError(code)) { _ in }
+        }
+    }
+    private var lastRetry = Date.distantPast
+
     /// While the drive is locked the extension answers notAuthenticated,
-    /// and macOS then stops asking it about those items. On iOS
-    /// signalErrorResolved would clear that; on the Mac it doesn't exist,
-    /// so disconnect the domain while locked (Finder shows the reason) and
-    /// reconnect on unlock, which makes the system try again.
+    /// and macOS then stops asking it about those items. Disconnect the
+    /// domain while locked (Finder shows the reason) and reconnect on unlock,
+    /// which makes the system try again.
     private var lastConnected: Bool?
     func engineConnected(_ connected: Bool) {
         guard state == .on, let m = manager, connected != lastConnected else { return }
@@ -237,6 +255,7 @@ final class FinderDomain: ObservableObject {
         for item in items {
             let policy: NSFileProviderContentPolicy? = item.contentPolicy
             if policy == .downloadEagerlyAndKeepDownloaded { continue }
+            if item.isUploaded == false { continue } // not in the cloud yet
             if item.itemIdentifier == .rootContainer || item.itemIdentifier == .trashContainer { continue }
             do {
                 try await m.evictItem(identifier: item.itemIdentifier)

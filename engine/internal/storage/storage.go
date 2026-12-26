@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/0xS4N4TG/ActuallyOpenMount/engine/internal/gate"
@@ -73,6 +74,8 @@ type Backend struct {
 	TopFolder    string // folder in My Drive, default "Sealdrive"
 	// OnToken is called when rclone refreshes the token.
 	OnToken func(tokenJSON string)
+	// TrashFolder deletes a folder that Google refuses to delete in one go.
+	TrashFolder func(ctx context.Context, id string) error
 
 	// LocalDir, when set, keeps everything in a local folder instead of
 	// Google Drive. For development and tests only.
@@ -129,6 +132,9 @@ func (b *Backend) newFs(ctx context.Context, name, root string) (fs.Fs, error) {
 }
 
 func (b *Backend) newFsIn(ctx context.Context, name, root, rootFolderID string) (fs.Fs, error) {
+	// rclone keeps this for renewing the sign-in, an hour from now. By then
+	// the request it came with has ended.
+	ctx = context.WithoutCancel(ctx)
 	if b.IsLocal() {
 		dir := filepath.Join(b.LocalDir, filepath.FromSlash(root))
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -164,6 +170,12 @@ func (b *Backend) newFsIn(ctx context.Context, name, root, rootFolderID string) 
 		// Deleted files go to Drive's trash, which is what Recently
 		// Deleted shows and restores from.
 		"use_trash": "true",
+		// rclone allows 10 requests a second by default, from a time when
+		// Google did too. A person may now use 325,000 units a minute; a new
+		// file costs 150. When Google objects, rclone still slows down.
+		"pacer_min_sleep": "20ms",
+		// Bigger pieces for big files: one request each.
+		"chunk_size": "32M",
 		// Keep the encrypted blobs away from Google Docs conversion.
 		"skip_gdocs": "true",
 	}
@@ -339,6 +351,7 @@ func (b *Backend) AppTrash() bool {
 // newRawFs opens a folder of an R2, B2 or Dropbox store as the backend
 // itself shows it, with nothing wrapped around it.
 func (b *Backend) newRawFs(ctx context.Context, name, root string) (fs.Fs, error) {
+	ctx = context.WithoutCancel(ctx) // see newFsIn
 	switch {
 	case b.R2 != nil:
 		return b.R2.Fs(name, root), nil
@@ -522,6 +535,7 @@ type Options struct {
 	CacheMaxAge  time.Duration // how long unused cached files stay
 	WriteBack    time.Duration // wait after a file closes before uploading
 	ReadOnly     bool
+	Plain        bool // PlainFolder isn't encrypted
 	// Tracker, when set, is told about every change and checks every
 	// download (see package integrity).
 	Tracker gate.Tracker
@@ -532,12 +546,18 @@ type Stack struct {
 	// Trash is Recently Deleted for stores with no bin of their own
 	// (R2, B2, Dropbox); nil for Google Drive, which has one.
 	Trash     *Trash
-	Crypt     fs.Fs
+	Crypt     fs.Fs // everything in the drive, also what isn't encrypted
 	Cipher    *crypt.Cipher
 	Gate      *gate.Fs
 	VFS       *vfs.VFS
 	cacheRoot string
 	cacheDir  string
+	maxName   int
+	maxPath   int
+	names     *names
+	plainMu   sync.Mutex
+	plainID   string
+	readBack  sync.Map // files without a checksum that were compared in full
 }
 
 // Open builds the stack for a master key.
@@ -557,9 +577,10 @@ func Open(ctx context.Context, b *Backend, master vault.MasterKey, ctl *gate.Con
 	}
 	g := gate.Wrap(ctx, data, ctl)
 	if opt.Tracker != nil {
-		g.SetTracker(opt.Tracker)
+		tracker := encryptedOnly{opt.Tracker}
+		g.SetTracker(tracker)
 		if trashed != nil {
-			trashed.setTracker(opt.Tracker)
+			trashed.setTracker(tracker)
 		}
 	}
 	remote := dataName + ":" + dataRoot
@@ -600,6 +621,13 @@ func Open(ctx context.Context, b *Backend, master vault.MasterKey, ctl *gate.Con
 		return nil, err
 	}
 
+	n := &names{c: cipher}
+	n.on.Store(opt.Plain)
+	all := newMixedFs(cf.(*crypt.Fs), g, n)
+	if b.Provider() == Google && !b.IsLocal() {
+		all.trashFolder = b.TrashFolder
+	}
+
 	vopt := vfscommon.Opt // global defaults
 	vopt.CacheMode = vfscommon.CacheModeFull
 	vopt.CacheMaxSize = opt.CacheMaxSize
@@ -625,25 +653,13 @@ func Open(ctx context.Context, b *Backend, master vault.MasterKey, ctl *gate.Con
 	vopt.DirPerms = 0o777
 	vopt.FilePerms = 0o666
 	vopt.Init(ctx)
-	writeBack := time.Duration(vopt.WriteBack)
-	waiting, err := WaitingInCache(config.GetCacheDir())
-	if err != nil {
-		fs.Errorf(nil, "look for files still to upload: %v", err)
-	}
-	if waiting > 0 {
-		vopt.WriteBack = fs.Duration(holdBack)
-	}
-	v := vfs.New(ctx, cf, &vopt)
-	if waiting > 0 {
-		if err := relink(ctx, v, writeBack); err != nil {
-			fs.Errorf(nil, "take up files still to upload: %v", err)
-		}
-	}
+	v := vfs.New(ctx, all, &vopt)
 
 	root := filepath.Join(config.GetCacheDir(), "vfs", filepath.FromSlash(encoder.OS.FromStandardPath(cryptName)))
-	st := &Stack{Crypt: cf, Cipher: cipher, Gate: g, VFS: v, cacheRoot: root, cacheDir: config.GetCacheDir()}
+	st := &Stack{Crypt: all, names: n, Cipher: cipher, Gate: g, VFS: v, cacheRoot: root, cacheDir: config.GetCacheDir()}
+	st.maxName, st.maxPath = b.limits()
 	if trashed != nil {
-		st.Trash = &Trash{s: trashed, cipher: cipher}
+		st.Trash = &Trash{s: trashed, names: n}
 	}
 	return st, nil
 }
@@ -661,39 +677,26 @@ func (s *Stack) CacheRoot() string { return s.cacheRoot }
 
 // DecryptPath turns a backend (encrypted) path into the name people see.
 func (s *Stack) DecryptPath(remote string) string {
-	if p, err := s.Cipher.DecryptFileName(remote); err == nil {
+	if p, err := s.names.decFile(remote); err == nil {
 		return p
 	}
 	return remote
 }
 
-// Close flushes pending uploads (waiting up to timeout) and shuts down.
-// It returns how many files were still waiting to upload when it gave up.
-// Those stay in the cache, their only copy, and upload after the next Open;
-// every other decrypted copy is deleted.
+// Close shuts the drive down and deletes the decrypted copies made for
+// reading. Uploads don't go through the VFS (see package queue), but should
+// a file be waiting in its cache all the same, it stays and is counted.
 func (s *Stack) Close(timeout time.Duration) int {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return s.CloseContext(ctx)
-}
-
-// CloseContext is Close, waiting for uploads until ctx ends.
-func (s *Stack) CloseContext(ctx context.Context) int {
-	n := pendingUploads(s.VFS)
-	for n > 0 && ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-		case <-time.After(200 * time.Millisecond):
-		}
-		n = pendingUploads(s.VFS)
+	deadline := time.Now().Add(timeout)
+	for pendingUploads(s.VFS) > 0 && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
 	}
 	s.VFS.Shutdown()
-	// Not VFS.CleanUp: that deletes the files still waiting too.
 	waiting, err := ClearUploaded(s.cacheDir)
 	if err != nil {
-		fs.Errorf(nil, "clear the staging cache: %v", err)
+		fs.Errorf(nil, "clear the cache: %v", err)
 	}
-	return max(n, waiting)
+	return waiting
 }
 
 func pendingUploads(v *vfs.VFS) int {
@@ -751,7 +754,11 @@ func (s ManifestStore) Put(ctx context.Context, name string, b []byte) error {
 	if o, err := s.F.NewObject(ctx, name); err == nil {
 		return o.Update(ctx, bytes.NewReader(b), src)
 	}
-	_, err := s.F.Put(ctx, bytes.NewReader(b), src)
+	put := s.F.Put
+	if fresh := s.F.Features().PutUnchecked; fresh != nil {
+		put = fresh // Put would look for the file once more
+	}
+	_, err := put(ctx, bytes.NewReader(b), src)
 	return err
 }
 
@@ -783,9 +790,13 @@ func (s ManifestStore) List(ctx context.Context) ([]integrity.Item, error) {
 }
 
 // ListData lists every encrypted file under the data folder with its
-// encrypted size, for integrity checks. It goes around the gate.
+// encrypted size, for integrity checks. It goes around the gate. Files that
+// aren't encrypted are left out.
 func (s *Stack) ListData(ctx context.Context, fn func(remote string, size int64) error) error {
 	return operations.ListFn(ctx, s.Gate.UnWrap(), func(o fs.Object) {
+		if plainRaw(o.Remote()) {
+			return
+		}
 		if err := fn(o.Remote(), o.Size()); err != nil {
 			fs.Errorf(nil, "integrity list: %v", err)
 		}

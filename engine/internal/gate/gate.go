@@ -11,6 +11,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -332,8 +333,48 @@ func (g *Fs) gated(ctx context.Context, in io.Reader, src fs.ObjectInfo, remote 
 	return g.wrapObject(o), nil
 }
 
+// Accept tells the tracker about a file that arrived without its knowledge:
+// an upload whose answer got lost. The caller has compared its content.
+func (g *Fs) Accept(ctx context.Context, remote string) error {
+	if g.tracker == nil {
+		return nil
+	}
+	o, err := g.Fs.NewObject(ctx, remote)
+	if err != nil {
+		return err
+	}
+	in, err := o.Open(ctx, &fs.RangeOption{Start: 0, End: HeaderSize - 1})
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	header := make([]byte, HeaderSize)
+	if _, err := io.ReadFull(in, header); err != nil {
+		return err
+	}
+	g.tracker.Commit(remote, header, o.Size())
+	return nil
+}
+
+type absentKey struct{}
+
+// Absent says that nothing is at the path of the next upload with this
+// context: the caller has just looked. The backend's Put would look once
+// more, which for a small file is a third of its requests. It holds for one
+// try; a second one has to look, because the first may have arrived.
+func Absent(ctx context.Context) context.Context {
+	first := &atomic.Bool{}
+	first.Store(true)
+	return context.WithValue(ctx, absentKey{}, first)
+}
+
 // Put uploads a new object.
 func (g *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if first, ok := ctx.Value(absentKey{}).(*atomic.Bool); ok && first.CompareAndSwap(true, false) {
+		if put := g.Fs.Features().PutUnchecked; put != nil {
+			return g.gated(ctx, in, src, src.Remote(), func(r io.Reader) (fs.Object, error) { return put(ctx, r, src, options...) })
+		}
+	}
 	return g.gated(ctx, in, src, src.Remote(), func(r io.Reader) (fs.Object, error) { return g.Fs.Put(ctx, r, src, options...) })
 }
 
@@ -380,6 +421,16 @@ func (g *Fs) Purge(ctx context.Context, dir string) error {
 		g.tracker.Purged(dir)
 	}
 	return err
+}
+
+// Purged notes that a folder was deleted some other way than with Purge.
+func (g *Fs) Purged(dir string) {
+	if flush := g.Fs.Features().DirCacheFlush; flush != nil {
+		flush()
+	}
+	if g.tracker != nil {
+		g.tracker.Purged(dir)
+	}
 }
 
 // CleanUp empties the trash.
